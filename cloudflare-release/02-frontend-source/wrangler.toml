@@ -1,0 +1,9 @@
+name = "cytitrustfund-bank-plc"
+compatibility_date = "2025-01-01"
+pages_build_output_dir = "dist"
+
+[vars]
+# Optional: set the URL of your hosted Django banking API here or in the Cloudflare dashboard
+# VITE_BANKING_API_URL = "https://banking-api.yourdomain.com"
+# Optional: set the URL of your hosted Node onboarding API (used by functions/api/[[path]].ts)
+# ONBOARDING_API_URL = "https://onboarding-api.yourdomain.com"

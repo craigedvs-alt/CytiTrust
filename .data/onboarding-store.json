@@ -1,0 +1,368 @@
+{
+  "sequenceCounter": 2,
+  "settings": {
+    "verificationDurationSeconds": 21600,
+    "updatedAt": 1797738300004,
+    "updatedBy": "system"
+  },
+  "applications": {
+    "CTB-2026-00001": {
+      "appId": "CTB-2026-00001",
+      "email": "accounttesteroo1@testmail.com",
+      "fullName": "Craige Davis",
+      "mobileCountryCode": "+1",
+      "mobileNumber": "6646446464",
+      "countryOfResidence": "United States",
+      "currentStage": "completed",
+      "completedStages": [
+        "registration",
+        "personal_information",
+        "identity_verification",
+        "account_configuration",
+        "security_setup",
+        "account_verification"
+      ],
+      "status": "APPROVED",
+      "accountStatus": "APPROVED",
+      "approvalType": "DEMO APPROVAL",
+      "statusNote": "Automatically transitioned to DEMO APPROVAL after the configured test verification window elapsed.",
+      "personalInfo": {
+        "firstName": "Craige",
+        "middleName": "",
+        "lastName": "Davis",
+        "dateOfBirth": "1990-12-22",
+        "nationality": "American",
+        "countryOfResidence": "United States",
+        "address": {
+          "streetAddress": "221 N main st",
+          "apartment": "num 1",
+          "city": "churubusco",
+          "state": "Indiana",
+          "zipCode": "46723"
+        }
+      },
+      "kyc": {
+        "documentType": "Driver's Licence",
+        "documentNumber": "A1l4433221",
+        "issueDate": "2026-12-12",
+        "expiryDate": "2028-12-12",
+        "issuingCountry": "United States",
+        "frontDoc": {
+          "side": "front",
+          "originalName": "coach-flat-icon-vector.jpg",
+          "storedFileName": "front_1797739208245_5a50287a.jpg",
+          "mimeType": "image/jpeg",
+          "sizeBytes": 17433,
+          "uploadedAt": 1797739208245,
+          "driveFileId": null
+        },
+        "backDoc": {
+          "side": "back",
+          "originalName": "526-5268060_passport-size-photo-icon-hd-png-download.png",
+          "storedFileName": "back_1797739247596_3db35942.png",
+          "mimeType": "image/png",
+          "sizeBytes": 78665,
+          "uploadedAt": 1797739247597,
+          "driveFileId": null
+        },
+        "verificationStatus": "APPROVED"
+      },
+      "accountConfig": {
+        "accountType": "Multi-Currency Global Account",
+        "baseCurrency": "USD",
+        "additionalCurrencies": [
+          "GBP"
+        ],
+        "statementPreference": "digital",
+        "emailAlerts": true,
+        "smsAlerts": false,
+        "acceptedTerms": true,
+        "acceptedTermsAt": 1797739412496
+      },
+      "security": {
+        "passwordConfigured": true,
+        "passwordHash": "1a05aa96b1fb5db41c0241596b59041d:c62900d315feeb60f8275d8bc67c7ed56e6459857154eb32153203eae62a03e81e0cd678be5d43d83ff00fc5ab33f73c3e3b4cb3c16edb53f0e8edfb1cdc4d4b",
+        "pinConfigured": true,
+        "pinHash": "a4c0b294af7149cd9be7448113f02e32:555abc848256eaa2f08f5ed2447a619d05f5d4c29557902bc8c3df1c2ae63d57839ef58e588935b54d51839948fcce51d8c2a0708b9a8d6fdf1c253721f06cf2",
+        "updatedAt": 1797739537318
+      },
+      "demoAccount": {
+        "demoAccountNumber": "DEMO-2002600001",
+        "demoIban": "GB00DEMO2026202600001",
+        "demoRoutingRef": "CTF-DEMO-INTL",
+        "demoCardLast4": "5744",
+        "demoCardExpiry": "12/29",
+        "demoCardLabel": "DEMO VIRTUAL CARD",
+        "demoBalance": 0,
+        "demoLedger": []
+      },
+      "createdAt": 1797738825434,
+      "updatedAt": 1797852591412,
+      "submittedAt": 1797739537318,
+      "verificationDurationSeconds": 21600,
+      "verificationDeadline": 1797761137318,
+      "approvedAt": 1797852591412,
+      "driveSync": {
+        "status": "queued",
+        "folderName": "ACCOUNT TESTER - CTB-2026-00001",
+        "folderId": null,
+        "subfolders": {},
+        "lastSyncedAt": null,
+        "lastError": null,
+        "pendingSections": [
+          "Registration Details",
+          "Personal Information",
+          "Identity Documents",
+          "Account Configuration",
+          "Application Status"
+        ],
+        "attempts": 0
+      }
+    },
+    "CTB-2026-00002": {
+      "appId": "CTB-2026-00002",
+      "email": "account.tester@cytitrustfund.test",
+      "fullName": "Account Tester",
+      "mobileCountryCode": "+1",
+      "mobileNumber": "5550192834",
+      "countryOfResidence": "United States",
+      "currentStage": "completed",
+      "completedStages": [
+        "registration",
+        "personal_information",
+        "identity_verification",
+        "account_configuration",
+        "security_setup",
+        "account_verification"
+      ],
+      "status": "APPROVED",
+      "accountStatus": "APPROVED",
+      "approvalType": "DEMO APPROVAL",
+      "statusNote": "Approved (DEMO APPROVAL) for dashboard and login environment testing.",
+      "personalInfo": {
+        "firstName": "Account",
+        "middleName": "",
+        "lastName": "Tester",
+        "dateOfBirth": "1992-08-15",
+        "nationality": "American",
+        "countryOfResidence": "United States",
+        "address": {
+          "streetAddress": "350 Fifth Avenue",
+          "apartment": "Suite 1400",
+          "city": "New York",
+          "state": "NY",
+          "zipCode": "10118"
+        }
+      },
+      "kyc": {
+        "documentType": "International Passport",
+        "documentNumber": "US94827163",
+        "issueDate": "2023-03-10",
+        "expiryDate": "2033-03-10",
+        "issuingCountry": "United States",
+        "frontDoc": {
+          "side": "front",
+          "originalName": "account-tester-id-front.png",
+          "storedFileName": "front_1797740109933_d77e7743.png",
+          "mimeType": "image/png",
+          "sizeBytes": 70,
+          "uploadedAt": 1797740109933,
+          "driveFileId": null
+        },
+        "backDoc": null,
+        "verificationStatus": "APPROVED"
+      },
+      "accountConfig": {
+        "accountType": "Multi-Currency Global Account",
+        "baseCurrency": "USD",
+        "additionalCurrencies": [
+          "EUR",
+          "GBP"
+        ],
+        "statementPreference": "digital",
+        "emailAlerts": true,
+        "smsAlerts": false,
+        "acceptedTerms": true,
+        "acceptedTermsAt": 1797740109945
+      },
+      "security": {
+        "passwordConfigured": true,
+        "passwordHash": "f614345ec35c7fb60a7d26e3ca766ea9:db315dcc859c7187745fac5d2bbd80b668e1797e1059b74d502d3e4b03201f1e5d37b19ee62c508983cd38b707cd8cb534bd709b5c297c805214f6071923719a",
+        "pinConfigured": true,
+        "pinHash": "2554f54608bfcfc58d8beeb7b5d0bee3:06a9057f030e141a6144ba697e00f0887e0978f0ed09cfc5c516ff5a1ed56b8f51ce9cc5f0c0260a5e2515d9fbf5af441a35a8761dc21671dfc052be9b692c7b",
+        "updatedAt": 1797740109949
+      },
+      "demoAccount": {
+        "demoAccountNumber": "DEMO-2002600002",
+        "demoIban": "GB00DEMO2026202600002",
+        "demoRoutingRef": "CTF-DEMO-INTL",
+        "demoCardLast4": "0175",
+        "demoCardExpiry": "12/29",
+        "demoCardLabel": "DEMO VIRTUAL CARD",
+        "demoBalance": 25000,
+        "demoLedger": [
+          {
+            "id": "demo_opening_1797740110112",
+            "amount": 25000,
+            "currency": "USD",
+            "method": "DEMO Opening Deposit",
+            "reference": "DEMO-OPEN-01",
+            "createdAt": 1797740110112
+          }
+        ]
+      },
+      "createdAt": 1797740109894,
+      "updatedAt": 1797740110112,
+      "submittedAt": 1797740109949,
+      "verificationDurationSeconds": 21600,
+      "verificationDeadline": null,
+      "approvedAt": 1797740110112,
+      "driveSync": {
+        "status": "queued",
+        "folderName": "ACCOUNT TESTER - CTB-2026-00002",
+        "folderId": null,
+        "subfolders": {},
+        "lastSyncedAt": null,
+        "lastError": null,
+        "pendingSections": [
+          "Registration Details",
+          "Personal Information",
+          "Identity Documents",
+          "Account Configuration",
+          "Application Status"
+        ],
+        "attempts": 0
+      }
+    }
+  },
+  "auditLogs": [
+    {
+      "id": "aud_1797852591412_2d9bffef",
+      "timestamp": 1797852591413,
+      "actor": "scheduler",
+      "action": "AUTO_DEMO_APPROVAL",
+      "appId": "CTB-2026-00001",
+      "detail": "Application transitioned from VERIFICATION PENDING to APPROVED (DEMO APPROVAL)."
+    },
+    {
+      "id": "aud_1797740119148_47cd6612",
+      "timestamp": 1797740119148,
+      "actor": "account.tester@cytitrustfund.test",
+      "action": "CUSTOMER_LOGIN",
+      "appId": "CTB-2026-00002",
+      "detail": "Signed in with email and password."
+    },
+    {
+      "id": "aud_test_approve_1797740110112",
+      "timestamp": 1797740110112,
+      "actor": "admin-provision",
+      "action": "ADMIN_STATUS_CHANGE",
+      "appId": "CTB-2026-00002",
+      "detail": "Set status to APPROVED (DEMO APPROVAL) for Account Tester."
+    },
+    {
+      "id": "aud_1797740110100_f3eb07d3",
+      "timestamp": 1797740110101,
+      "actor": "account.tester@cytitrustfund.test",
+      "action": "SECURITY_CONFIGURED_AND_SUBMITTED",
+      "appId": "CTB-2026-00002",
+      "detail": "Application submitted (VERIFICATION PENDING; deadline in 21600s)."
+    },
+    {
+      "id": "aud_1797740109945_a87774ee",
+      "timestamp": 1797740109945,
+      "actor": "account.tester@cytitrustfund.test",
+      "action": "ACCOUNT_CONFIG_SAVED",
+      "appId": "CTB-2026-00002",
+      "detail": "Configured Multi-Currency Global Account (USD)."
+    },
+    {
+      "id": "aud_1797740109939_9f40a63b",
+      "timestamp": 1797740109939,
+      "actor": "account.tester@cytitrustfund.test",
+      "action": "KYC_SUBMITTED",
+      "appId": "CTB-2026-00002",
+      "detail": "Submitted International Passport details (VERIFICATION PENDING)."
+    },
+    {
+      "id": "aud_1797740109933_7ca11781",
+      "timestamp": 1797740109934,
+      "actor": "account.tester@cytitrustfund.test",
+      "action": "KYC_DOCUMENT_UPLOADED",
+      "appId": "CTB-2026-00002",
+      "detail": "Uploaded front document (account-tester-id-front.png)."
+    },
+    {
+      "id": "aud_1797740109926_5a7807d6",
+      "timestamp": 1797740109926,
+      "actor": "account.tester@cytitrustfund.test",
+      "action": "PERSONAL_INFO_SAVED",
+      "appId": "CTB-2026-00002",
+      "detail": "Saved personal details and residential address."
+    },
+    {
+      "id": "aud_1797740109894_f91dff69",
+      "timestamp": 1797740109895,
+      "actor": "account.tester@cytitrustfund.test",
+      "action": "APPLICATION_REGISTERED",
+      "appId": "CTB-2026-00002",
+      "detail": "Created registration for Account Tester (United States)."
+    },
+    {
+      "id": "aud_1797739537437_710305ce",
+      "timestamp": 1797739537437,
+      "actor": "accounttesteroo1@testmail.com",
+      "action": "SECURITY_CONFIGURED_AND_SUBMITTED",
+      "appId": "CTB-2026-00001",
+      "detail": "Application submitted (VERIFICATION PENDING; deadline in 21600s)."
+    },
+    {
+      "id": "aud_1797739412496_008fd0f9",
+      "timestamp": 1797739412496,
+      "actor": "accounttesteroo1@testmail.com",
+      "action": "ACCOUNT_CONFIG_SAVED",
+      "appId": "CTB-2026-00001",
+      "detail": "Configured Multi-Currency Global Account (USD)."
+    },
+    {
+      "id": "aud_1797739315937_fc186bfb",
+      "timestamp": 1797739315937,
+      "actor": "accounttesteroo1@testmail.com",
+      "action": "KYC_SUBMITTED",
+      "appId": "CTB-2026-00001",
+      "detail": "Submitted Driver's Licence details (VERIFICATION PENDING)."
+    },
+    {
+      "id": "aud_1797739247597_a139201a",
+      "timestamp": 1797739247597,
+      "actor": "accounttesteroo1@testmail.com",
+      "action": "KYC_DOCUMENT_UPLOADED",
+      "appId": "CTB-2026-00001",
+      "detail": "Uploaded back document (526-5268060_passport-size-photo-icon-hd-png-download.png)."
+    },
+    {
+      "id": "aud_1797739208245_6caa674b",
+      "timestamp": 1797739208245,
+      "actor": "accounttesteroo1@testmail.com",
+      "action": "KYC_DOCUMENT_UPLOADED",
+      "appId": "CTB-2026-00001",
+      "detail": "Uploaded front document (coach-flat-icon-vector.jpg)."
+    },
+    {
+      "id": "aud_1797739025547_7d2f3b1c",
+      "timestamp": 1797739025547,
+      "actor": "accounttesteroo1@testmail.com",
+      "action": "PERSONAL_INFO_SAVED",
+      "appId": "CTB-2026-00001",
+      "detail": "Saved personal details and residential address."
+    },
+    {
+      "id": "aud_1797738825434_b85478b4",
+      "timestamp": 1797738825434,
+      "actor": "accounttesteroo1@testmail.com",
+      "action": "APPLICATION_REGISTERED",
+      "appId": "CTB-2026-00001",
+      "detail": "Created registration for Account Tester (United States)."
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "name": "cytitrustfund-onboarding-api",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "start": "NODE_ENV=production tsx server.ts",
+    "dev": "tsx server.ts"
+  },
+  "dependencies": {
+    "express": "^5.3.0",
+    "tsx": "^4.23.16"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.12",
+    "typescript": "^5.8.3"
+  }
+}

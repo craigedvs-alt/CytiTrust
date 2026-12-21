@@ -1,0 +1,366 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Hardened Primitives ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerified() && request.auth.token.email == 'craigedvs@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // --- Validation Blueprints ---
+    function isValidAdminUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'displayName', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidChatThread(data) {
+      return data.keys().hasAll([
+          'threadId', 'visitorUid', 'visitorName', 'visitorEmail',
+          'status', 'lastMessageText', 'lastSenderRole',
+          'unreadForAdmin', 'unreadForVisitor', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'threadId', 'visitorUid', 'visitorName', 'visitorEmail',
+          'status', 'lastMessageText', 'lastSenderRole',
+          'unreadForAdmin', 'unreadForVisitor', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.threadId) &&
+        isValidId(data.visitorUid) &&
+        data.visitorName is string && data.visitorName.size() >= 1 && data.visitorName.size() <= 120 &&
+        data.visitorEmail is string && data.visitorEmail.size() >= 3 && data.visitorEmail.size() <= 254 &&
+        data.status in ['open', 'resolved'] &&
+        data.lastMessageText is string && data.lastMessageText.size() >= 1 && data.lastMessageText.size() <= 2000 &&
+        data.lastSenderRole in ['visitor', 'admin'] &&
+        data.unreadForAdmin is int && data.unreadForAdmin >= 0 && data.unreadForAdmin <= 10000 &&
+        data.unreadForVisitor is int && data.unreadForVisitor >= 0 && data.unreadForVisitor <= 10000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidChatMessage(data) {
+      return data.keys().hasAll([
+          'messageId', 'threadId', 'senderUid', 'senderName',
+          'senderRole', 'text', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'messageId', 'threadId', 'senderUid', 'senderName',
+          'senderRole', 'text', 'createdAt'
+        ]) &&
+        isValidId(data.messageId) &&
+        isValidId(data.threadId) &&
+        isValidId(data.senderUid) &&
+        data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 120 &&
+        data.senderRole in ['visitor', 'admin'] &&
+        data.text is string && data.text.size() >= 1 && data.text.size() <= 2000 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidBankAccount(data) {
+      return data.keys().hasAll([
+          'uid', 'ownerName', 'ownerEmail', 'accountStatus',
+          'accountNumberUsd', 'accountNumberEur', 'accountNumberGbp',
+          'balanceUsd', 'balanceEur', 'balanceGbp', 'riskNote',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'ownerName', 'ownerEmail', 'accountStatus',
+          'accountNumberUsd', 'accountNumberEur', 'accountNumberGbp',
+          'balanceUsd', 'balanceEur', 'balanceGbp', 'riskNote',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 120 &&
+        data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 254 &&
+        data.accountStatus in ['active', 'under_review', 'restricted'] &&
+        data.accountNumberUsd is string && data.accountNumberUsd.size() >= 4 && data.accountNumberUsd.size() <= 32 &&
+        data.accountNumberEur is string && data.accountNumberEur.size() >= 4 && data.accountNumberEur.size() <= 32 &&
+        data.accountNumberGbp is string && data.accountNumberGbp.size() >= 4 && data.accountNumberGbp.size() <= 32 &&
+        (data.balanceUsd is int || data.balanceUsd is float) && data.balanceUsd >= 0 && data.balanceUsd <= 1000000000 &&
+        (data.balanceEur is int || data.balanceEur is float) && data.balanceEur >= 0 && data.balanceEur <= 1000000000 &&
+        (data.balanceGbp is int || data.balanceGbp is float) && data.balanceGbp >= 0 && data.balanceGbp <= 1000000000 &&
+        data.riskNote is string && data.riskNote.size() <= 500 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidBankTransaction(data) {
+      return data.keys().hasAll([
+          'txId', 'ownerUid', 'ownerName', 'ownerEmail',
+          'currency', 'direction', 'amount', 'description',
+          'reference', 'category', 'status', 'initiatedBy',
+          'adminNote', 'effectiveDate', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'txId', 'ownerUid', 'ownerName', 'ownerEmail',
+          'currency', 'direction', 'amount', 'description',
+          'reference', 'category', 'status', 'initiatedBy',
+          'adminNote', 'effectiveDate', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.txId) &&
+        isValidId(data.ownerUid) &&
+        data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 120 &&
+        data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 254 &&
+        data.currency in ['USD', 'EUR', 'GBP'] &&
+        data.direction in ['credit', 'debit'] &&
+        (data.amount is int || data.amount is float) && data.amount > 0 && data.amount <= 100000000 &&
+        data.description is string && data.description.size() >= 1 && data.description.size() <= 240 &&
+        data.reference is string && data.reference.size() >= 1 && data.reference.size() <= 120 &&
+        data.category in ['transfer', 'deposit', 'withdrawal', 'adjustment', 'fee'] &&
+        data.status in ['pending', 'approved', 'declined'] &&
+        data.initiatedBy in ['user', 'admin'] &&
+        data.adminNote is string && data.adminNote.size() <= 500 &&
+        data.effectiveDate is string && data.effectiveDate.size() >= 1 && data.effectiveDate.size() <= 40 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // --- Collection: /admins/{adminUid} ---
+    match /admins/{adminUid} {
+      allow get: if isVerified() && isValidId(adminUid) && (request.auth.uid == adminUid || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isBootstrappedAdmin() &&
+        isValidId(adminUid) &&
+        isValidAdminUser(incoming()) &&
+        incoming().uid == adminUid &&
+        incoming().createdAt == request.time;
+      allow update: if isBootstrappedAdmin() &&
+        isValidId(adminUid) &&
+        isValidAdminUser(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email']);
+      allow delete: if isBootstrappedAdmin() && isValidId(adminUid) && adminUid != request.auth.uid;
+    }
+
+    // --- Collection: /chat_threads/{threadId} ---
+    match /chat_threads/{threadId} {
+      allow get: if isVerified() && isValidId(threadId) && (
+        existing().visitorUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isVerified() && (
+        existing().visitorUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerified() &&
+        isValidId(threadId) &&
+        isValidChatThread(incoming()) &&
+        incoming().threadId == threadId &&
+        incoming().visitorUid == request.auth.uid &&
+        incoming().visitorEmail == request.auth.token.email &&
+        incoming().status == 'open' &&
+        incoming().lastSenderRole == 'visitor' &&
+        incoming().unreadForAdmin == 1 &&
+        incoming().unreadForVisitor == 0 &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() &&
+        isValidId(threadId) &&
+        isValidChatThread(incoming()) &&
+        incoming().threadId == existing().threadId &&
+        incoming().visitorUid == existing().visitorUid &&
+        incoming().visitorEmail == existing().visitorEmail &&
+        incoming().visitorName == existing().visitorName &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'lastMessageText', 'lastSenderRole',
+              'unreadForAdmin', 'unreadForVisitor', 'updatedAt'
+            ])
+          ) ||
+          (
+            existing().visitorUid == request.auth.uid &&
+            existing().status != 'resolved' &&
+            (
+              (
+                incoming().status == 'open' &&
+                incoming().lastSenderRole == 'visitor' &&
+                incoming().unreadForAdmin == existing().unreadForAdmin + 1 &&
+                incoming().unreadForVisitor == 0 &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'lastMessageText', 'lastSenderRole',
+                  'unreadForAdmin', 'unreadForVisitor', 'updatedAt'
+                ])
+              ) ||
+              (
+                incoming().status == existing().status &&
+                incoming().lastMessageText == existing().lastMessageText &&
+                incoming().lastSenderRole == existing().lastSenderRole &&
+                incoming().unreadForAdmin == existing().unreadForAdmin &&
+                incoming().unreadForVisitor == 0 &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'unreadForVisitor', 'updatedAt'
+                ])
+              )
+            )
+          )
+        );
+
+      allow delete: if false;
+
+      // --- Subcollection: /chat_threads/{threadId}/messages/{messageId} ---
+      match /messages/{messageId} {
+        allow get: if isVerified() && isValidId(threadId) && isValidId(messageId) && (
+          get(/databases/$(database)/documents/chat_threads/$(threadId)).data.visitorUid == request.auth.uid ||
+          isAdmin()
+        );
+        allow list: if isVerified() && (
+          get(/databases/$(database)/documents/chat_threads/$(threadId)).data.visitorUid == request.auth.uid ||
+          isAdmin()
+        );
+        allow create: if isVerified() &&
+          isValidId(threadId) &&
+          isValidId(messageId) &&
+          isValidChatMessage(incoming()) &&
+          incoming().messageId == messageId &&
+          incoming().threadId == threadId &&
+          incoming().senderUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          existsAfter(/databases/$(database)/documents/chat_threads/$(threadId)) &&
+          getAfter(/databases/$(database)/documents/chat_threads/$(threadId)).data.updatedAt == request.time &&
+          (
+            (
+              incoming().senderRole == 'visitor' &&
+              getAfter(/databases/$(database)/documents/chat_threads/$(threadId)).data.visitorUid == request.auth.uid &&
+              getAfter(/databases/$(database)/documents/chat_threads/$(threadId)).data.status != 'resolved'
+            ) ||
+            (
+              incoming().senderRole == 'admin' &&
+              isAdmin()
+            )
+          );
+
+        allow update: if false;
+        allow delete: if false;
+      }
+    }
+
+    // --- Collection: /bank_accounts/{uid} ---
+    match /bank_accounts/{uid} {
+      allow get: if isVerified() && isValidId(uid) && (
+        request.auth.uid == uid ||
+        isAdmin()
+      );
+      allow list: if isVerified() && (
+        existing().uid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerified() &&
+        isValidId(uid) &&
+        isValidBankAccount(incoming()) &&
+        incoming().uid == uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            uid == request.auth.uid &&
+            incoming().ownerEmail == request.auth.token.email &&
+            incoming().accountStatus == 'active' &&
+            incoming().balanceUsd == 18450 &&
+            incoming().balanceEur == 7240.5 &&
+            incoming().balanceGbp == 5610.25 &&
+            incoming().riskNote == ''
+          )
+        );
+      allow update: if isAdmin() &&
+        isValidId(uid) &&
+        isValidBankAccount(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().ownerEmail == existing().ownerEmail &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'ownerName', 'accountStatus', 'balanceUsd', 'balanceEur',
+          'balanceGbp', 'riskNote', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // --- Collection: /transactions/{txId} ---
+    match /transactions/{txId} {
+      allow get: if isVerified() && isValidId(txId) && (
+        existing().ownerUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isVerified() && (
+        existing().ownerUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerified() &&
+        isValidId(txId) &&
+        isValidBankTransaction(incoming()) &&
+        incoming().txId == txId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/bank_accounts/$(incoming().ownerUid)) &&
+        (
+          (
+            isAdmin() &&
+            incoming().initiatedBy == 'admin'
+          ) ||
+          (
+            incoming().ownerUid == request.auth.uid &&
+            incoming().ownerEmail == request.auth.token.email &&
+            incoming().initiatedBy == 'user' &&
+            incoming().status == 'pending' &&
+            incoming().adminNote == '' &&
+            get(/databases/$(database)/documents/bank_accounts/$(request.auth.uid)).data.accountStatus == 'active'
+          )
+        );
+      allow update: if isAdmin() &&
+        isValidId(txId) &&
+        isValidBankTransaction(incoming()) &&
+        incoming().txId == existing().txId &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().ownerEmail == existing().ownerEmail &&
+        incoming().initiatedBy == existing().initiatedBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'currency', 'direction', 'amount', 'description',
+          'reference', 'category', 'status', 'adminNote',
+          'effectiveDate', 'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(txId);
+    }
+  }
+}
