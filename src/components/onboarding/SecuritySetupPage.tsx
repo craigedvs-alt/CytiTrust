@@ -100,8 +100,8 @@ export function SecuritySetupPage({ onNavigate, onReturnHome }: SecuritySetupPag
       const res = await saveSecuritySetup({
         password,
         confirmPassword,
-        transactionPin,
-        confirmTransactionPin,
+        pin: transactionPin,
+        confirmPin: confirmTransactionPin,
       });
       setApplication(res.application);
       onNavigate(res.nextRoute);

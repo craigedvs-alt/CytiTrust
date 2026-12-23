@@ -1,14 +1,4 @@
-import {
-  doc,
-  getDoc,
-  runTransaction,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  type Timestamp,
-} from 'firebase/firestore';
-import type { User } from 'firebase/auth';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import { cfFetchJson, type AppUser } from './cloudflareClient';
 
 export type CurrencyCode = 'USD' | 'EUR' | 'GBP';
 export type AccountStatus = 'active' | 'under_review' | 'restricted';
@@ -34,8 +24,8 @@ export interface BankAccount {
   balanceEur: number;
   balanceGbp: number;
   riskNote: string;
-  createdAt: Timestamp | null;
-  updatedAt: Timestamp | null;
+  createdAt: number | null;
+  updatedAt: number | null;
 }
 
 export interface BankTransaction {
@@ -53,8 +43,8 @@ export interface BankTransaction {
   initiatedBy: TransactionInitiator;
   adminNote: string;
   effectiveDate: string;
-  createdAt: Timestamp | null;
-  updatedAt: Timestamp | null;
+  createdAt: number | null;
+  updatedAt: number | null;
 }
 
 export const BANKING_LIMITS = {
@@ -77,49 +67,8 @@ const CURRENCY_SYMBOLS: Record<CurrencyCode, string> = {
   GBP: '£',
 };
 
-const BALANCE_FIELD_MAP: Record<
-  CurrencyCode,
-  'balanceUsd' | 'balanceEur' | 'balanceGbp'
-> = {
-  USD: 'balanceUsd',
-  EUR: 'balanceEur',
-  GBP: 'balanceGbp',
-};
-
 function roundMoney(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
-}
-
-function generateId(prefix: string): string {
-  const rand =
-    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-      ? crypto.randomUUID().replace(/-/g, '').slice(0, 14)
-      : Math.random().toString(36).slice(2, 14);
-  return `${prefix}_${Date.now()}_${rand}`;
-}
-
-function generateReference(): string {
-  const suffix = Math.floor(100000 + Math.random() * 900000);
-  const stamp = new Date().toISOString().slice(2, 10).replace(/-/g, '');
-  return `CTF-${stamp}-${suffix}`;
-}
-
-function deriveAccountNumber(uid: string, prefix: string): string {
-  let hash = 0;
-  for (let i = 0; i < uid.length; i += 1) {
-    hash = (hash * 31 + uid.charCodeAt(i)) >>> 0;
-  }
-  const body = String(hash % 100000000).padStart(8, '0');
-  return `${prefix}-${body.slice(0, 4)}-${body.slice(4, 8)}`;
-}
-
-function safeOwnerName(user: User): string {
-  const raw = (user.displayName || user.email?.split('@')[0] || 'Client').trim();
-  return raw.slice(0, 120) || 'Client';
-}
-
-function signedDelta(direction: TransactionDirection, amount: number): number {
-  return direction === 'credit' ? amount : -amount;
 }
 
 export function todayIsoDate(): string {
@@ -184,50 +133,35 @@ export function validatePositiveAmount(raw: number): number {
   return rounded;
 }
 
-export async function ensureUserBankAccount(user: User): Promise<BankAccount> {
-  if (!user.email) {
-    throw new Error('A verified email address is required to open an account.');
-  }
-  const ref = doc(db, 'bank_accounts', user.uid);
-  try {
-    const existing = await getDoc(ref);
-    if (existing.exists()) {
-      return existing.data() as BankAccount;
-    }
+export async function fetchMyBankAccount(): Promise<BankAccount | null> {
+  const res = await cfFetchJson<{ account: BankAccount | null }>('/api/banking/my-account');
+  return res.account;
+}
 
-    const payload = {
-      uid: user.uid,
-      ownerName: safeOwnerName(user),
-      ownerEmail: user.email,
-      accountStatus: 'active' as AccountStatus,
-      accountNumberUsd: deriveAccountNumber(user.uid, '8401'),
-      accountNumberEur: deriveAccountNumber(`${user.uid}:eur`, '9782'),
-      accountNumberGbp: deriveAccountNumber(`${user.uid}:gbp`, '8263'),
-      balanceUsd: STARTER_BALANCES.balanceUsd,
-      balanceEur: STARTER_BALANCES.balanceEur,
-      balanceGbp: STARTER_BALANCES.balanceGbp,
-      riskNote: '',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
+export async function ensureUserBankAccount(): Promise<BankAccount> {
+  const res = await cfFetchJson<{ account: BankAccount }>('/api/banking/my-account/ensure', {
+    method: 'POST',
+  });
+  return res.account;
+}
 
-    await setDoc(ref, payload);
-    const created = await getDoc(ref);
-    if (!created.exists()) {
-      throw new Error('Account creation did not complete.');
-    }
-    return created.data() as BankAccount;
-  } catch (err) {
-    if (err instanceof Error && err.message.startsWith('Account creation')) {
-      throw err;
-    }
-    handleFirestoreError(err, OperationType.WRITE, `bank_accounts/${user.uid}`);
-    throw err;
-  }
+export async function fetchMyTransactions(): Promise<BankTransaction[]> {
+  const res = await cfFetchJson<{ transactions: BankTransaction[] }>('/api/banking/my-transactions');
+  return res.transactions;
+}
+
+export async function fetchAllAdminAccounts(): Promise<BankAccount[]> {
+  const res = await cfFetchJson<{ accounts: BankAccount[] }>('/api/banking/admin/accounts');
+  return res.accounts;
+}
+
+export async function fetchAllAdminTransactions(): Promise<BankTransaction[]> {
+  const res = await cfFetchJson<{ transactions: BankTransaction[] }>('/api/banking/admin/transactions');
+  return res.transactions;
 }
 
 export interface SubmitUserTxInput {
-  user: User;
+  user?: AppUser;
   currency: CurrencyCode;
   direction: TransactionDirection;
   amount: number;
@@ -240,150 +174,40 @@ export interface SubmitUserTxInput {
 export async function submitUserTransactionRequest(
   input: SubmitUserTxInput
 ): Promise<string> {
-  if (!input.user.email) {
-    throw new Error('Verified email address is required.');
-  }
   const amount = validatePositiveAmount(input.amount);
-  const description = input.description.trim().slice(0, BANKING_LIMITS.maxDescriptionLength);
-  if (!description) {
-    throw new Error('Please enter a transaction description.');
-  }
-  const reference = (input.reference?.trim() || generateReference()).slice(
-    0,
-    BANKING_LIMITS.maxReferenceLength
-  );
-  const effectiveDate = (input.effectiveDate?.trim() || todayIsoDate()).slice(0, 40);
-
-  const txId = generateId('tx');
-  const txRef = doc(db, 'transactions', txId);
-
-  try {
-    await setDoc(txRef, {
-      txId,
-      ownerUid: input.user.uid,
-      ownerName: safeOwnerName(input.user),
-      ownerEmail: input.user.email,
+  const res = await cfFetchJson<{ txId: string }>('/api/banking/transactions/request', {
+    method: 'POST',
+    body: {
       currency: input.currency,
       direction: input.direction,
       amount,
-      description,
-      reference,
+      description: input.description.trim().slice(0, BANKING_LIMITS.maxDescriptionLength),
+      reference: input.reference?.trim().slice(0, BANKING_LIMITS.maxReferenceLength),
       category: input.category,
-      status: 'pending' as TransactionStatus,
-      initiatedBy: 'user' as TransactionInitiator,
-      adminNote: '',
-      effectiveDate,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    return txId;
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `transactions/${txId}`);
-    throw err;
-  }
+      effectiveDate: input.effectiveDate || todayIsoDate(),
+    },
+  });
+  return res.txId;
 }
 
 export async function approvePendingTransaction(params: {
   txId: string;
   adminNote?: string;
 }): Promise<void> {
-  const txRef = doc(db, 'transactions', params.txId);
-  const cleanedNote = (params.adminNote ?? '').trim().slice(0, BANKING_LIMITS.maxNoteLength);
-
-  try {
-    await runTransaction(db, async (trx) => {
-      const txSnap = await trx.get(txRef);
-      if (!txSnap.exists()) {
-        throw new Error('Transaction record was not found.');
-      }
-      const tx = txSnap.data() as BankTransaction;
-      if (tx.status !== 'pending') {
-        throw new Error('Only pending transactions can be approved.');
-      }
-
-      const accRef = doc(db, 'bank_accounts', tx.ownerUid);
-      const accSnap = await trx.get(accRef);
-      if (!accSnap.exists()) {
-        throw new Error('Client bank account was not found.');
-      }
-      const acc = accSnap.data() as BankAccount;
-      const field = BALANCE_FIELD_MAP[tx.currency];
-      const nextBalance = roundMoney(acc[field] + signedDelta(tx.direction, tx.amount));
-
-      if (nextBalance < 0) {
-        throw new Error(
-          `Insufficient ${tx.currency} balance (${formatCurrencyAmount(acc[field], tx.currency)}) to approve this debit.`
-        );
-      }
-      if (nextBalance > BANKING_LIMITS.maxBalance) {
-        throw new Error(`Resulting ${tx.currency} balance exceeds account limit.`);
-      }
-
-      const balanceUpdates: Partial<
-        Pick<BankAccount, 'balanceUsd' | 'balanceEur' | 'balanceGbp'>
-      > & { updatedAt: ReturnType<typeof serverTimestamp> } = {
-        updatedAt: serverTimestamp(),
-      };
-      balanceUpdates[field] = nextBalance;
-
-      trx.update(accRef, balanceUpdates);
-      trx.update(txRef, {
-        status: 'approved' as TransactionStatus,
-        adminNote: cleanedNote,
-        updatedAt: serverTimestamp(),
-      });
-    });
-  } catch (err) {
-    if (
-      err instanceof Error &&
-      (err.message.startsWith('Insufficient ') ||
-        err.message.startsWith('Only pending ') ||
-        err.message.startsWith('Transaction record') ||
-        err.message.startsWith('Client bank account') ||
-        err.message.startsWith('Resulting '))
-    ) {
-      throw err;
-    }
-    handleFirestoreError(err, OperationType.UPDATE, `transactions/${params.txId}`);
-    throw err;
-  }
+  await cfFetchJson(`/api/banking/admin/transactions/${encodeURIComponent(params.txId)}/approve`, {
+    method: 'POST',
+    body: { adminNote: params.adminNote || '' },
+  });
 }
 
 export async function declinePendingTransaction(params: {
   txId: string;
   adminNote?: string;
 }): Promise<void> {
-  const txRef = doc(db, 'transactions', params.txId);
-  const cleanedNote = (params.adminNote ?? '').trim().slice(0, BANKING_LIMITS.maxNoteLength);
-
-  try {
-    await runTransaction(db, async (trx) => {
-      const txSnap = await trx.get(txRef);
-      if (!txSnap.exists()) {
-        throw new Error('Transaction record was not found.');
-      }
-      const tx = txSnap.data() as BankTransaction;
-      if (tx.status !== 'pending') {
-        throw new Error('Only pending transactions can be declined.');
-      }
-
-      trx.update(txRef, {
-        status: 'declined' as TransactionStatus,
-        adminNote: cleanedNote,
-        updatedAt: serverTimestamp(),
-      });
-    });
-  } catch (err) {
-    if (
-      err instanceof Error &&
-      (err.message.startsWith('Only pending ') ||
-        err.message.startsWith('Transaction record'))
-    ) {
-      throw err;
-    }
-    handleFirestoreError(err, OperationType.UPDATE, `transactions/${params.txId}`);
-    throw err;
-  }
+  await cfFetchJson(`/api/banking/admin/transactions/${encodeURIComponent(params.txId)}/decline`, {
+    method: 'POST',
+    body: { adminNote: params.adminNote || '' },
+  });
 }
 
 export interface InitiateAdminTxInput {
@@ -403,85 +227,22 @@ export async function initiateAdminTransaction(
   input: InitiateAdminTxInput
 ): Promise<string> {
   const amount = validatePositiveAmount(input.amount);
-  const description = input.description.trim().slice(0, BANKING_LIMITS.maxDescriptionLength);
-  if (!description) {
-    throw new Error('Enter a description for the transaction.');
-  }
-  const reference = (input.reference?.trim() || generateReference()).slice(
-    0,
-    BANKING_LIMITS.maxReferenceLength
-  );
-  const adminNote = (input.adminNote ?? '').trim().slice(0, BANKING_LIMITS.maxNoteLength);
-  const effectiveDate = (input.effectiveDate?.trim() || todayIsoDate()).slice(0, 40);
-
-  const txId = generateId('tx');
-  const txRef = doc(db, 'transactions', txId);
-  const accRef = doc(db, 'bank_accounts', input.account.uid);
-
-  try {
-    await runTransaction(db, async (trx) => {
-      const accSnap = await trx.get(accRef);
-      if (!accSnap.exists()) {
-        throw new Error('Client bank account was not found.');
-      }
-      const acc = accSnap.data() as BankAccount;
-
-      if (input.status === 'approved') {
-        const field = BALANCE_FIELD_MAP[input.currency];
-        const nextBalance = roundMoney(
-          acc[field] + signedDelta(input.direction, amount)
-        );
-        if (nextBalance < 0) {
-          throw new Error(
-            `Insufficient ${input.currency} balance (${formatCurrencyAmount(acc[field], input.currency)}) for this debit.`
-          );
-        }
-        if (nextBalance > BANKING_LIMITS.maxBalance) {
-          throw new Error(`Resulting ${input.currency} balance exceeds account limit.`);
-        }
-
-        const balanceUpdates: Partial<
-          Pick<BankAccount, 'balanceUsd' | 'balanceEur' | 'balanceGbp'>
-        > & { updatedAt: ReturnType<typeof serverTimestamp> } = {
-          updatedAt: serverTimestamp(),
-        };
-        balanceUpdates[field] = nextBalance;
-        trx.update(accRef, balanceUpdates);
-      }
-
-      trx.set(txRef, {
-        txId,
-        ownerUid: acc.uid,
-        ownerName: acc.ownerName,
-        ownerEmail: acc.ownerEmail,
-        currency: input.currency,
-        direction: input.direction,
-        amount,
-        description,
-        reference,
-        category: input.category,
-        status: input.status,
-        initiatedBy: 'admin' as TransactionInitiator,
-        adminNote,
-        effectiveDate,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    });
-
-    return txId;
-  } catch (err) {
-    if (
-      err instanceof Error &&
-      (err.message.startsWith('Insufficient ') ||
-        err.message.startsWith('Client bank account') ||
-        err.message.startsWith('Resulting '))
-    ) {
-      throw err;
-    }
-    handleFirestoreError(err, OperationType.WRITE, `transactions/${txId}`);
-    throw err;
-  }
+  const res = await cfFetchJson<{ txId: string }>('/api/banking/admin/transactions', {
+    method: 'POST',
+    body: {
+      ownerUid: input.account.uid,
+      currency: input.currency,
+      direction: input.direction,
+      amount,
+      description: input.description.trim().slice(0, BANKING_LIMITS.maxDescriptionLength),
+      reference: input.reference?.trim().slice(0, BANKING_LIMITS.maxReferenceLength),
+      category: input.category,
+      status: input.status,
+      adminNote: input.adminNote || '',
+      effectiveDate: input.effectiveDate || todayIsoDate(),
+    },
+  });
+  return res.txId;
 }
 
 export interface UpdateTxHistoryInput {
@@ -501,158 +262,19 @@ export async function updateTransactionHistoryEntry(
   input: UpdateTxHistoryInput
 ): Promise<void> {
   const amount = validatePositiveAmount(input.amount);
-  const description = input.description.trim().slice(0, BANKING_LIMITS.maxDescriptionLength);
-  const reference = input.reference.trim().slice(0, BANKING_LIMITS.maxReferenceLength);
-  const adminNote = input.adminNote.trim().slice(0, BANKING_LIMITS.maxNoteLength);
-  const effectiveDate = input.effectiveDate.trim().slice(0, 40) || todayIsoDate();
-
-  if (!description) {
-    throw new Error('Description cannot be empty.');
-  }
-  if (!reference) {
-    throw new Error('Reference cannot be empty.');
-  }
-
-  const txRef = doc(db, 'transactions', input.txId);
-
-  try {
-    await runTransaction(db, async (trx) => {
-      const txSnap = await trx.get(txRef);
-      if (!txSnap.exists()) {
-        throw new Error('Transaction record was not found.');
-      }
-      const prev = txSnap.data() as BankTransaction;
-      const accRef = doc(db, 'bank_accounts', prev.ownerUid);
-      const accSnap = await trx.get(accRef);
-      if (!accSnap.exists()) {
-        throw new Error('Client bank account was not found.');
-      }
-      const acc = accSnap.data() as BankAccount;
-
-      const balances: Record<CurrencyCode, number> = {
-        USD: acc.balanceUsd,
-        EUR: acc.balanceEur,
-        GBP: acc.balanceGbp,
-      };
-
-      // Reverse prior approved effect
-      if (prev.status === 'approved') {
-        balances[prev.currency] = roundMoney(
-          balances[prev.currency] - signedDelta(prev.direction, prev.amount)
-        );
-      }
-
-      // Apply new approved effect
-      if (input.status === 'approved') {
-        balances[input.currency] = roundMoney(
-          balances[input.currency] + signedDelta(input.direction, amount)
-        );
-      }
-
-      (['USD', 'EUR', 'GBP'] as CurrencyCode[]).forEach((code) => {
-        if (balances[code] < 0) {
-          throw new Error(
-            `This update would make the client's ${code} balance negative (${formatCurrencyAmount(balances[code], code)}).`
-          );
-        }
-        if (balances[code] > BANKING_LIMITS.maxBalance) {
-          throw new Error(`Resulting ${code} balance exceeds account limit.`);
-        }
-      });
-
-      const changedBalances =
-        balances.USD !== acc.balanceUsd ||
-        balances.EUR !== acc.balanceEur ||
-        balances.GBP !== acc.balanceGbp;
-
-      if (changedBalances) {
-        const balanceUpdates: Partial<
-          Pick<BankAccount, 'balanceUsd' | 'balanceEur' | 'balanceGbp'>
-        > & { updatedAt: ReturnType<typeof serverTimestamp> } = {
-          balanceUsd: balances.USD,
-          balanceEur: balances.EUR,
-          balanceGbp: balances.GBP,
-          updatedAt: serverTimestamp(),
-        };
-        trx.update(accRef, balanceUpdates);
-      }
-
-      trx.update(txRef, {
-        currency: input.currency,
-        direction: input.direction,
-        amount,
-        description,
-        reference,
-        category: input.category,
-        status: input.status,
-        adminNote,
-        effectiveDate,
-        updatedAt: serverTimestamp(),
-      });
-    });
-  } catch (err) {
-    if (
-      err instanceof Error &&
-      (err.message.startsWith('This update would') ||
-        err.message.startsWith('Resulting ') ||
-        err.message.startsWith('Transaction record') ||
-        err.message.startsWith('Client bank account'))
-    ) {
-      throw err;
-    }
-    handleFirestoreError(err, OperationType.UPDATE, `transactions/${input.txId}`);
-    throw err;
-  }
+  await cfFetchJson(`/api/banking/admin/transactions/${encodeURIComponent(input.txId)}`, {
+    method: 'PUT',
+    body: {
+      ...input,
+      amount,
+    },
+  });
 }
 
 export async function deleteTransactionHistoryEntry(txId: string): Promise<void> {
-  const txRef = doc(db, 'transactions', txId);
-
-  try {
-    await runTransaction(db, async (trx) => {
-      const txSnap = await trx.get(txRef);
-      if (!txSnap.exists()) {
-        throw new Error('Transaction record was not found.');
-      }
-      const prev = txSnap.data() as BankTransaction;
-
-      if (prev.status === 'approved') {
-        const accRef = doc(db, 'bank_accounts', prev.ownerUid);
-        const accSnap = await trx.get(accRef);
-        if (accSnap.exists()) {
-          const acc = accSnap.data() as BankAccount;
-          const field = BALANCE_FIELD_MAP[prev.currency];
-          const nextBalance = roundMoney(
-            acc[field] - signedDelta(prev.direction, prev.amount)
-          );
-          if (nextBalance < 0) {
-            throw new Error(
-              `Cannot delete this approved credit because it would make the ${prev.currency} balance negative (${formatCurrencyAmount(nextBalance, prev.currency)}).`
-            );
-          }
-          const balanceUpdates: Partial<
-            Pick<BankAccount, 'balanceUsd' | 'balanceEur' | 'balanceGbp'>
-          > & { updatedAt: ReturnType<typeof serverTimestamp> } = {
-            updatedAt: serverTimestamp(),
-          };
-          balanceUpdates[field] = nextBalance;
-          trx.update(accRef, balanceUpdates);
-        }
-      }
-
-      trx.delete(txRef);
-    });
-  } catch (err) {
-    if (
-      err instanceof Error &&
-      (err.message.startsWith('Cannot delete ') ||
-        err.message.startsWith('Transaction record'))
-    ) {
-      throw err;
-    }
-    handleFirestoreError(err, OperationType.DELETE, `transactions/${txId}`);
-    throw err;
-  }
+  await cfFetchJson(`/api/banking/admin/transactions/${encodeURIComponent(txId)}`, {
+    method: 'DELETE',
+  });
 }
 
 export async function updateAccountMonitoring(params: {
@@ -660,17 +282,14 @@ export async function updateAccountMonitoring(params: {
   accountStatus: AccountStatus;
   riskNote: string;
 }): Promise<void> {
-  const accRef = doc(db, 'bank_accounts', params.uid);
-  const riskNote = params.riskNote.trim().slice(0, BANKING_LIMITS.maxNoteLength);
-
-  try {
-    await updateDoc(accRef, {
-      accountStatus: params.accountStatus,
-      riskNote,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `bank_accounts/${params.uid}`);
-    throw err;
-  }
+  await cfFetchJson(
+    `/api/banking/admin/accounts/${encodeURIComponent(params.uid)}/monitoring`,
+    {
+      method: 'PATCH',
+      body: {
+        accountStatus: params.accountStatus,
+        riskNote: params.riskNote,
+      },
+    }
+  );
 }

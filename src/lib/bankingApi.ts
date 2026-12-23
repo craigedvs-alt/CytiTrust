@@ -1,4 +1,4 @@
-import { auth } from './firebase';
+import { getAppSessionToken } from './cloudflareClient';
 
 export type SupportedCurrency = 'USD' | 'EUR' | 'GBP';
 
@@ -301,12 +301,12 @@ export function addDecimalStrings(a: string, b: string, operation: 'add' | 'sub'
   return `${neg ? '-' : ''}${whole.toString()}.${frac}`;
 }
 
-async function getBearerToken(forceRefresh = false): Promise<string> {
-  const currentUser = auth.currentUser;
-  if (!currentUser) {
+async function getBearerToken(): Promise<string> {
+  const token = getAppSessionToken();
+  if (!token) {
     throw new BankingApiError('Authentication required.', 401, false);
   }
-  return currentUser.getIdToken(forceRefresh);
+  return token;
 }
 
 async function requestJson<T>(
@@ -329,8 +329,8 @@ async function requestJson<T>(
   const qs = params.toString();
   const url = `${baseUrl}${path}${qs ? `?${qs}` : ''}`;
 
-  const execute = async (forceRefresh: boolean) => {
-    const token = await getBearerToken(forceRefresh);
+  const execute = async () => {
+    const token = await getBearerToken();
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 2500);
     try {
@@ -350,10 +350,7 @@ async function requestJson<T>(
 
   let res: Response;
   try {
-    res = await execute(false);
-    if (res.status === 401) {
-      res = await execute(true);
-    }
+    res = await execute();
   } catch (err) {
     if (err instanceof BankingApiError) throw err;
     throw new BankingApiError(
@@ -674,7 +671,7 @@ export const bankingApi = {
         if (v) qs.set(k, v);
       }
     }
-    const token = await getBearerToken(false);
+    const token = await getBearerToken();
     const res = await fetch(
       `${baseUrl}/api/v1/reports/export-csv/${qs.toString() ? `?${qs.toString()}` : ''}`,
       { headers: { Authorization: `Bearer ${token}` } }

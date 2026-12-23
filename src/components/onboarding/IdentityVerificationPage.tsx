@@ -38,19 +38,6 @@ const COUNTRY_OPTIONS: SelectOption[] = COUNTRIES.map((c) => ({
 const MAX_BYTES = 5 * 1024 * 1024;
 const ACCEPTED_TYPES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'application/pdf']);
 
-function readFileAsBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = String(reader.result || '');
-      const commaIdx = result.indexOf(',');
-      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
-    };
-    reader.onerror = () => reject(new Error('Could not read the selected file.'));
-    reader.readAsDataURL(file);
-  });
-}
-
 interface UploadCardProps {
   side: 'front' | 'back';
   title: string;
@@ -329,26 +316,12 @@ export function IdentityVerificationPage({
       return;
     }
 
-    const mimeType =
-      file.type && ACCEPTED_TYPES.has(file.type.toLowerCase())
-        ? file.type.toLowerCase()
-        : ext === 'pdf'
-          ? 'application/pdf'
-          : ext === 'png'
-            ? 'image/png'
-            : 'image/jpeg';
-
     try {
       setUploadProgress((prev) => ({ ...prev, [side]: 10 }));
-      const base64Data = await readFileAsBase64(file);
       const res = await uploadIdentityDocument(
-        {
-          side,
-          fileName: file.name,
-          mimeType,
-          base64Data,
-        },
-        (pct) => setUploadProgress((prev) => ({ ...prev, [side]: pct }))
+        side,
+        file,
+        (pct: number) => setUploadProgress((prev) => ({ ...prev, [side]: pct }))
       );
       setApplication(res.application);
     } catch (err) {

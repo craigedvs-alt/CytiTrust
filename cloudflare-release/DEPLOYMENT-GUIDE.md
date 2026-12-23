@@ -1,58 +1,51 @@
-# Cytitrustfund Bank Plc — Cloudflare Deployment Package
+# Cytitrustfund Bank Plc — Cloudflare Pages + D1 + R2 Deployment Guide
 
-This package separates the site cleanly so you can publish the frontend on **Cloudflare Pages** and deploy the backend services independently if you need them.
+100% Cloudflare infrastructure with **zero Firebase** and **only completely free API integrations**:
 
-## Folder Structure
-
-- `01-pages-static/` — Pre-built static site (`index.html`, `assets/`, `_redirects`, `_headers`, `robots.txt`). Ready to upload straight to Cloudflare Pages (**Direct Upload**).
-- `02-frontend-source/` — Clean React + Vite + TypeScript frontend source with `wrangler.toml`, `public/_redirects`, `public/_headers`, and an optional `/api/*` proxy function (`functions/api/[[path]].ts`) for Cloudflare Pages **Git or Wrangler deploys**.
-- `03-backend-onboarding-node/` — Standalone Express onboarding server (`server.ts`) for `/api/onboarding/*`.
-- `04-backend-django/` — Optional Django REST Framework banking backend (PostgreSQL).
-- `05-firebase/` — Firebase Firestore security rules, blueprint, and public web config.
-
-> Note: Private runtime customer data (`.data/`) and unreferenced raw media (`MEDIA FILES/`) were excluded for security and cleanliness. All active images are already bundled inside `01-pages-static/assets/` and `02-frontend-source/src/assets/`.
+- **Frontend:** Cloudflare Pages (React + Vite + Tailwind CSS)
+- **Backend API:** Cloudflare Pages Functions (`functions/api/[[path]].ts`)
+- **Database:** Cloudflare D1 (SQLite) — binding `DB`
+- **File Storage:** Cloudflare R2 — binding `FILES_BUCKET`
+- **Live FX Rates (Free, no key):** ECB Frankfurter API (`api.frankfurter.app`), cached 10 minutes
+- **Bot Protection (Free):** Cloudflare Turnstile (optional; enabled when both keys are set)
+- **Email Alerts (Free tier, no card required):** Resend (optional; enabled when `RESEND_API_KEY` + `EMAIL_FROM` are set)
 
 ---
 
-## Option A: Fastest Deploy (Cloudflare Pages Direct Upload)
+## Step-by-Step Deployment
 
-1. Go to **Cloudflare Dashboard** → **Workers & Pages** → **Create** → **Pages** → **Upload assets**.
-2. Upload the contents of **`01-pages-static/`** (or zip its contents).
-3. Click **Deploy site**.
-   - `_redirects` automatically handles clean SPA routes like `/register`, `/dashboard`, `/admin`, and `/banking`.
-   - `_headers` applies security headers and immutable caching for hashed assets.
+Open a terminal inside `02-cloudflare-pages-full/`:
 
-## Option B: Git / Wrangler Deploy (Recommended for Updates & API Proxy)
-
-1. Push the contents of **`02-frontend-source/`** to a Git repository.
-2. In **Cloudflare Dashboard** → **Workers & Pages** → **Create** → **Pages** → **Connect to Git**:
-   - **Framework preset**: `Vite`
-   - **Build command**: `npm run build`
-   - **Build output directory**: `dist`
-3. (Optional) Add Environment Variables in Cloudflare Pages:
-   - `VITE_BANKING_API_URL` — URL of your hosted Django banking API (if used).
-   - `ONBOARDING_API_URL` — URL of your hosted Node onboarding server (enables `functions/api/[[path]].ts` to proxy `/api/*` on the same domain with no CORS issues).
-
----
-
-## Required Firebase Step After Publishing
-
-Add your live Cloudflare domain (for example, `your-site.pages.dev` and any custom domain) to:
-**Firebase Console** → **Authentication** → **Settings** → **Authorized domains**
-
-Without this step, Google Sign-In and Firebase Auth popups will be rejected on the live Cloudflare domain.
-
----
-
-## Running the Onboarding API (`03-backend-onboarding-node/`)
-
-Cloudflare Pages serves static sites and edge functions; it cannot persist local disk files (`.data/onboarding-store.json` and `.data/uploads/`). If you need the live onboarding registration/upload backend, host `03-backend-onboarding-node/` on a Node host with persistent disk (e.g., Render, Railway, Fly.io, or a VPS):
-
-```bash
-cd 03-backend-onboarding-node
-npm install
-# Set ONBOARDING_SESSION_SECRET and PORT in your host environment
-npm start
-```
-
-Then set `ONBOARDING_API_URL` in Cloudflare Pages (`02-frontend-source` deploy) to point to that server's HTTPS URL.
+1. Install packages and sign in:
+   ```bash
+   npm install
+   npx wrangler login
+   ```
+2. Create the D1 database and paste the returned `database_id` into `wrangler.toml`:
+   ```bash
+   npx wrangler d1 create cytitrustfund-db
+   npx wrangler d1 execute cytitrustfund-db --remote --file=./schema.sql
+   ```
+3. Create the R2 bucket:
+   ```bash
+   npx wrangler r2 bucket create cytitrustfund-files
+   ```
+4. Configure required secrets:
+   ```bash
+   npx wrangler pages secret put SESSION_SECRET
+   npx wrangler pages secret put ADMIN_EMAIL
+   npx wrangler pages secret put ADMIN_PASSWORD
+   ```
+   *(If `ADMIN_PASSWORD` is left unset, `/#/admin` shows a one-time first-run setup form to claim the password into D1.)*
+5. Configure optional **free** API secrets:
+   ```bash
+   npx wrangler pages secret put TURNSTILE_SECRET_KEY
+   npx wrangler pages secret put RESEND_API_KEY
+   npx wrangler pages secret put EMAIL_FROM
+   ```
+   Set `VITE_TURNSTILE_SITE_KEY` as a build-time variable in Cloudflare Pages if enabling Turnstile.
+6. Build and deploy:
+   ```bash
+   npm run build
+   npx wrangler pages deploy dist --project-name=cytitrustfund-bank-plc
+   ```

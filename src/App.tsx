@@ -13,7 +13,7 @@ import { LiveChatWidget } from './components/LiveChatWidget';
 import { AdminPanel } from './components/AdminPanel';
 import { CustomerPortal } from './components/customer/CustomerPortal';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { FirebaseAuthProvider } from './context/FirebaseAuthContext';
+import { AuthProvider } from './context/AuthContext';
 import { BankingProfileProvider } from './context/BankingProfileContext';
 import { OnboardingProvider } from './context/OnboardingContext';
 import { RegistrationPage } from './components/onboarding/RegistrationPage';
@@ -217,11 +217,11 @@ export function App() {
 
   return (
     <ErrorBoundary>
-      <FirebaseAuthProvider>
+      <AuthProvider>
         <BankingProfileProvider>
           <OnboardingProvider>{renderContent()}</OnboardingProvider>
         </BankingProfileProvider>
-      </FirebaseAuthProvider>
+      </AuthProvider>
     </ErrorBoundary>
   );
 }

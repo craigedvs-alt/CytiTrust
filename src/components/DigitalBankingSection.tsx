@@ -6,11 +6,9 @@ import {
   LayoutDashboard,
   Wallet,
 } from 'lucide-react';
-import { collection, doc, limit, onSnapshot, query, where } from 'firebase/firestore';
 import type { ModalKind } from './InfoModal';
-import { useFirebaseAuth } from '../context/FirebaseAuthContext';
+import { useAuth } from '../context/AuthContext';
 import { useBankingProfile } from '../context/BankingProfileContext';
-import { db, handleFirestoreError, OperationType, signInWithGoogle } from '../lib/firebase';
 import {
   bankingApi,
   formatMoneyString,
@@ -18,6 +16,8 @@ import {
   type CustomerTransactionRecord,
 } from '../lib/bankingApi';
 import {
+  fetchMyBankAccount,
+  fetchMyTransactions,
   formatCurrencyAmount,
   transactionStatusLabel,
   type BankAccount as FirestoreBankAccount,
@@ -89,7 +89,7 @@ export function DigitalBankingSection({
   onOpenModal,
   onOpenCustomerPortal,
 }: DigitalBankingSectionProps) {
-  const { authReady, user } = useFirebaseAuth();
+  const { authReady, user } = useAuth();
   const { authMe, isBackendOffline } = useBankingProfile();
   const [liveAccounts, setLiveAccounts] = useState<BankAccountRecord[] | null>(null);
   const [liveTx, setLiveTx] = useState<CustomerTransactionRecord[]>([]);
@@ -122,41 +122,28 @@ export function DigitalBankingSection({
   }, [authReady, user, authMe, isBackendOffline]);
 
   useEffect(() => {
+    let active = true;
     if (!authReady || !user || !isBackendOffline) {
       setFsAccount(null);
       setFsTx([]);
       return;
     }
 
-    const unsubAcc = onSnapshot(
-      doc(db, 'bank_accounts', user.uid),
-      (snap) => {
-        setFsAccount(snap.exists() ? (snap.data() as FirestoreBankAccount) : null);
-      },
-      (err) => {
-        handleFirestoreError(err, OperationType.GET, `bank_accounts/${user.uid}`);
-      }
-    );
+    const load = () => {
+      Promise.all([fetchMyBankAccount(), fetchMyTransactions()])
+        .then(([acc, rows]) => {
+          if (!active) return;
+          setFsAccount(acc);
+          setFsTx(rows.slice(0, 4));
+        })
+        .catch(() => {});
+    };
 
-    const unsubTx = onSnapshot(
-      query(collection(db, 'transactions'), where('ownerUid', '==', user.uid), limit(20)),
-      (snap) => {
-        const rows = snap.docs.map((d) => d.data() as FirestoreBankTransaction);
-        rows.sort((a, b) => {
-          const aMs = a.createdAt ? a.createdAt.toMillis() : 0;
-          const bMs = b.createdAt ? b.createdAt.toMillis() : 0;
-          return bMs - aMs;
-        });
-        setFsTx(rows.slice(0, 4));
-      },
-      (err) => {
-        handleFirestoreError(err, OperationType.LIST, 'transactions');
-      }
-    );
-
+    load();
+    const timer = window.setInterval(load, 8000);
     return () => {
-      unsubAcc();
-      unsubTx();
+      active = false;
+      window.clearInterval(timer);
     };
   }, [authReady, user, isBackendOffline]);
 
@@ -164,11 +151,10 @@ export function DigitalBankingSection({
     setSigningIn(true);
     try {
       if (!user) {
-        await signInWithGoogle();
+        onOpenModal('signin');
+        return;
       }
       onOpenCustomerPortal?.();
-    } catch {
-      // ignore popup cancel
     } finally {
       setSigningIn(false);
     }

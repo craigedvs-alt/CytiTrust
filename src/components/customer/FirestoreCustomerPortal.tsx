@@ -1,13 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import {
-  collection,
-  doc,
-  limit,
-  onSnapshot,
-  query,
-  where,
-} from 'firebase/firestore';
-import {
   AlertTriangle,
   ArrowLeft,
   ArrowLeftRight,
@@ -17,13 +9,15 @@ import {
   LogOut,
   ShieldCheck,
 } from 'lucide-react';
-import type { User } from 'firebase/auth';
-import { db, handleFirestoreError, OperationType, signOutUser } from '../../lib/firebase';
+import { useAuth } from '../../context/AuthContext';
+import { fetchLiveFxRates, type AppUser, type LiveFxRatesResponse } from '../../lib/cloudflareClient';
 import {
   accountStatusLabel,
   BANKING_LIMITS,
   categoryLabel,
   ensureUserBankAccount,
+  fetchMyBankAccount,
+  fetchMyTransactions,
   formatCurrencyAmount,
   submitUserTransactionRequest,
   transactionStatusLabel,
@@ -36,7 +30,7 @@ import {
 import { HorizontalScrollRow } from '../HorizontalScrollRow';
 
 interface FirestoreCustomerPortalProps {
-  user: User;
+  user: AppUser;
   isAdmin: boolean;
   onExitPortal: () => void;
   onOpenAdmin?: () => void;
@@ -50,6 +44,7 @@ export function FirestoreCustomerPortal({
   onExitPortal,
   onOpenAdmin,
 }: FirestoreCustomerPortalProps) {
+  const { signOut } = useAuth();
   const [activeTab, setActiveTab] = useState<PortalTab>('overview');
   const [account, setAccount] = useState<BankAccount | null>(null);
   const [accountLoading, setAccountLoading] = useState(true);
@@ -67,44 +62,53 @@ export function FirestoreCustomerPortal({
   const [errorText, setErrorText] = useState<string | null>(null);
   const [successText, setSuccessText] = useState<string | null>(null);
 
+  // Live free FX reference rates (ECB Frankfurter)
+  const [fxBase, setFxBase] = useState<CurrencyCode>('USD');
+  const [fxData, setFxData] = useState<LiveFxRatesResponse | null>(null);
+  const [fxError, setFxError] = useState<string | null>(null);
+
   useEffect(() => {
-    const accRef = doc(db, 'bank_accounts', user.uid);
-    const unsubAcc = onSnapshot(
-      accRef,
-      (snap) => {
-        setAccount(snap.exists() ? (snap.data() as BankAccount) : null);
-        setAccountLoading(false);
-      },
-      (err) => {
-        handleFirestoreError(err, OperationType.GET, `bank_accounts/${user.uid}`);
-        setAccountLoading(false);
-      }
-    );
-
-    const txQuery = query(
-      collection(db, 'transactions'),
-      where('ownerUid', '==', user.uid),
-      limit(100)
-    );
-    const unsubTx = onSnapshot(
-      txQuery,
-      (snap) => {
-        const rows = snap.docs.map((d) => d.data() as BankTransaction);
-        rows.sort((a, b) => {
-          const aMs = a.createdAt ? a.createdAt.toMillis() : 0;
-          const bMs = b.createdAt ? b.createdAt.toMillis() : 0;
-          return bMs - aMs;
-        });
-        setTransactions(rows);
-      },
-      (err) => {
-        handleFirestoreError(err, OperationType.LIST, 'transactions');
-      }
-    );
-
+    let active = true;
+    setFxError(null);
+    fetchLiveFxRates(fxBase)
+      .then((res) => {
+        if (active) setFxData(res);
+      })
+      .catch(() => {
+        if (active) {
+          setFxData(null);
+          setFxError('Live FX rates are temporarily unavailable.');
+        }
+      });
     return () => {
-      unsubAcc();
-      unsubTx();
+      active = false;
+    };
+  }, [fxBase]);
+
+  useEffect(() => {
+    let active = true;
+    const load = async () => {
+      try {
+        const [acc, rows] = await Promise.all([
+          fetchMyBankAccount(),
+          fetchMyTransactions(),
+        ]);
+        if (!active) return;
+        setAccount(acc);
+        setTransactions(rows);
+      } catch (err) {
+        if (active) {
+          setErrorText(err instanceof Error ? err.message : 'Unable to load account data.');
+        }
+      } finally {
+        if (active) setAccountLoading(false);
+      }
+    };
+    void load();
+    const timer = window.setInterval(() => void load(), 6000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
     };
   }, [user.uid]);
 
@@ -113,7 +117,7 @@ export function FirestoreCustomerPortal({
     setActivating(true);
     setErrorText(null);
     try {
-      const created = await ensureUserBankAccount(user);
+      const created = await ensureUserBankAccount();
       setAccount(created);
       setSuccessText('Your USD, EUR, and GBP multi-currency accounts are now active.');
     } catch (err) {
@@ -188,7 +192,7 @@ export function FirestoreCustomerPortal({
             )}
             <button
               type="button"
-              onClick={() => void signOutUser()}
+              onClick={() => void signOut()}
               className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-200 hover:text-white whitespace-nowrap shrink-0"
             >
               <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
@@ -336,6 +340,56 @@ export function FirestoreCustomerPortal({
                         </p>
                       </div>
                     ))}
+                  </div>
+
+                  <div className="bg-white border border-[#E2E7ED] rounded-lg p-5 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h2 className="text-sm font-semibold text-[#102B50]">
+                          Live Reference Exchange Rates
+                        </h2>
+                        <p className="text-xs text-[#667085]">
+                          {fxData ? `Source: ${fxData.source}` : 'Free European Central Bank feed'}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1">
+                        {(['USD', 'EUR', 'GBP'] as CurrencyCode[]).map((code) => (
+                          <button
+                            key={code}
+                            type="button"
+                            onClick={() => setFxBase(code)}
+                            className={`px-2.5 py-1 rounded text-xs font-mono font-semibold border transition-colors ${
+                              fxBase === code
+                                ? 'bg-[#102B50] text-white border-[#102B50]'
+                                : 'bg-[#F4F6F8] text-[#102B50] border-[#E2E7ED] hover:border-[#2457A7]'
+                            }`}
+                          >
+                            {code}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    {fxError ? (
+                      <p className="text-xs text-[#667085]">{fxError}</p>
+                    ) : !fxData ? (
+                      <p className="text-xs text-[#667085]">Loading live rates...</p>
+                    ) : (
+                      <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5">
+                        {Object.entries(fxData.rates).map(([code, rate]) => (
+                          <div
+                            key={code}
+                            className="bg-[#F4F6F8] border border-[#E2E7ED] rounded-md px-3 py-2 text-center"
+                          >
+                            <p className="text-[11px] font-semibold text-[#667085]">
+                              1 {fxBase} → {code}
+                            </p>
+                            <p className="text-sm font-mono font-bold tabular-nums text-[#102B50] mt-0.5">
+                              {rate.toFixed(code === 'JPY' ? 2 : 4)}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
 
                   <div className="bg-white border border-[#E2E7ED] rounded-lg overflow-hidden">

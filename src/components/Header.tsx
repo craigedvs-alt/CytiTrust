@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Menu, X } from 'lucide-react';
 import { DesktopNavigation, MobileNavigation } from './Navigation';
 import type { ModalKind } from './InfoModal';
-import { useFirebaseAuth } from '../context/FirebaseAuthContext';
+import { useAuth } from '../context/AuthContext';
 import cytitrustfundLogo from '../assets/images/cytitrustfund-logo.png';
 
 interface HeaderProps {
@@ -19,7 +19,7 @@ export function Header({
   onNavigate,
 }: HeaderProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
-  const { user, isAdmin } = useFirebaseAuth();
+  const { user, isAdmin } = useAuth();
 
   useEffect(() => {
     if (!mobileOpen) return;

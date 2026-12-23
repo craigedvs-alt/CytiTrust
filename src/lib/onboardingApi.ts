@@ -21,7 +21,8 @@ export interface UploadedDocMeta {
   mimeType: string;
   sizeBytes: number;
   uploadedAt: number;
-  driveFileId: string | null;
+  storageProvider?: string;
+  r2Key?: string;
 }
 
 export interface DemoFundingEntry {
@@ -97,14 +98,10 @@ export interface OnboardingApplication {
   verificationDeadline: number | null;
   remainingSeconds: number;
   approvedAt: number | null;
-  driveSync: {
-    status: 'queued' | 'synced' | 'error';
-    folderName: string;
-    folderId: string | null;
-    lastSyncedAt: number | null;
-    lastError: string | null;
-    pendingSections: string[];
-    attempts: number;
+  storage?: {
+    database: string;
+    files: string;
+    documentCount: number;
   };
 }
 
@@ -117,32 +114,15 @@ export interface OnboardingAuditEntry {
   detail: string;
 }
 
-export interface AdminOnboardingSettings {
-  verificationDurationSeconds: number;
-  updatedAt: number;
-  updatedBy: string;
-  masterDriveFolderName: string;
-  designatedDriveAccount: string;
-  presets: Array<{ label: string; seconds: number }>;
-}
-
 export interface AdminApplicationsResponse {
   applications: OnboardingApplication[];
   settings: {
     verificationDurationSeconds: number;
     updatedAt: number;
-    updatedBy: string;
   };
-  masterDriveFolderName: string;
-  designatedDriveAccount: string;
+  storageProvider: string;
+  bucketLabel: string;
   auditLogs: OnboardingAuditEntry[];
-}
-
-export interface DriveSyncResponse {
-  synced: number;
-  failed: number;
-  errors: Array<{ appId: string; error: string }>;
-  masterFolderId?: string;
 }
 
 // Strict in-memory token storage (never persisted in localStorage or sessionStorage)
@@ -178,7 +158,8 @@ export async function registerCustomer(payload: {
   mobileCountryCode: string;
   mobileNumber: string;
   countryOfResidence: string;
-}): Promise<{ token: string; nextRoute: string; application: OnboardingApplication }> {
+  turnstileToken?: string;
+}): Promise<{ token: string; application: OnboardingApplication; nextRoute: string }> {
   const res = await fetch('/api/onboarding/register', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -190,7 +171,8 @@ export async function registerCustomer(payload: {
 export async function loginCustomer(payload: {
   email: string;
   password: string;
-}): Promise<{ token: string; nextRoute: string; application: OnboardingApplication }> {
+  turnstileToken?: string;
+}): Promise<{ token: string; application: OnboardingApplication }> {
   const res = await fetch('/api/onboarding/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -201,9 +183,8 @@ export async function loginCustomer(payload: {
 
 export async function fetchCurrentApplication(
   token?: string | null
-): Promise<{ nextRoute: string; application: OnboardingApplication }> {
+): Promise<{ application: OnboardingApplication }> {
   const res = await fetch('/api/onboarding/me', {
-    method: 'GET',
     headers: customerHeaders(token),
   });
   return parseApiResponse(res);
@@ -222,9 +203,9 @@ export async function savePersonalInformation(payload: {
   nationality: string;
   countryOfResidence: string;
   address: Record<string, string>;
-}): Promise<{ nextRoute: string; application: OnboardingApplication }> {
+}): Promise<{ application: OnboardingApplication; nextRoute: string }> {
   const res = await fetch('/api/onboarding/personal-information', {
-    method: 'PUT',
+    method: 'POST',
     headers: customerHeaders(),
     body: JSON.stringify(payload),
   });
@@ -232,51 +213,59 @@ export async function savePersonalInformation(payload: {
 }
 
 export function uploadIdentityDocument(
-  payload: {
-    side: 'front' | 'back';
-    fileName: string;
-    mimeType: string;
-    base64Data: string;
-  },
+  side: 'front' | 'back',
+  file: File,
   onProgress?: (percent: number) => void
-): Promise<{ document: UploadedDocMeta; application: OnboardingApplication }> {
+): Promise<{ application: OnboardingApplication }> {
   return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/onboarding/identity-verification/upload', true);
-    xhr.setRequestHeader('Content-Type', 'application/json');
-    if (inMemoryCustomerToken) {
-      xhr.setRequestHeader('Authorization', `Bearer ${inMemoryCustomerToken}`);
-    }
-
-    xhr.upload.onprogress = (event) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read the selected file.'));
+    reader.onprogress = (event) => {
       if (event.lengthComputable && onProgress) {
-        onProgress(Math.min(95, Math.round((event.loaded / event.total) * 100)));
+        onProgress(Math.min(40, Math.round((event.loaded / event.total) * 40)));
       }
     };
-
-    xhr.onload = () => {
-      try {
-        const data = JSON.parse(xhr.responseText || '{}') as {
-          error?: string;
-          document: UploadedDocMeta;
-          application: OnboardingApplication;
-        };
-        if (xhr.status >= 200 && xhr.status < 300) {
-          onProgress?.(100);
-          resolve({ document: data.document, application: data.application });
-        } else {
-          reject(new Error(data.error || `Upload failed (${xhr.status})`));
+    reader.onload = () => {
+      const dataBase64 = String(reader.result || '');
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/onboarding/identity-verification/upload', true);
+      xhr.setRequestHeader('Content-Type', 'application/json');
+      if (inMemoryCustomerToken) {
+        xhr.setRequestHeader('Authorization', `Bearer ${inMemoryCustomerToken}`);
+      }
+      xhr.upload.onprogress = (event) => {
+        if (event.lengthComputable && onProgress) {
+          const uploadPct = 40 + Math.round((event.loaded / event.total) * 58);
+          onProgress(Math.min(98, uploadPct));
         }
-      } catch {
-        reject(new Error('Unexpected server response during file upload.'));
-      }
+      };
+      xhr.onerror = () => reject(new Error('Upload interrupted. Please try again.'));
+      xhr.onload = () => {
+        try {
+          const parsed = JSON.parse(xhr.responseText || '{}') as {
+            application?: OnboardingApplication;
+            error?: string;
+          };
+          if (xhr.status >= 200 && xhr.status < 300 && parsed.application) {
+            onProgress?.(100);
+            resolve({ application: parsed.application });
+          } else {
+            reject(new Error(parsed.error || `Upload failed (${xhr.status})`));
+          }
+        } catch {
+          reject(new Error('Unexpected response from server during upload.'));
+        }
+      };
+      xhr.send(
+        JSON.stringify({
+          side,
+          fileName: file.name,
+          mimeType: file.type,
+          dataBase64,
+        })
+      );
     };
-
-    xhr.onerror = () => {
-      reject(new Error('Network error while uploading document. Please try again.'));
-    };
-
-    xhr.send(JSON.stringify(payload));
+    reader.readAsDataURL(file);
   });
 }
 
@@ -294,9 +283,7 @@ export async function fetchCustomerDocumentBlobUrl(
   side: 'front' | 'back'
 ): Promise<string> {
   const res = await fetch(`/api/onboarding/identity-verification/document/${side}`, {
-    headers: inMemoryCustomerToken
-      ? { Authorization: `Bearer ${inMemoryCustomerToken}` }
-      : {},
+    headers: customerHeaders(),
   });
   if (!res.ok) {
     throw new Error('Could not load document preview.');
@@ -311,9 +298,9 @@ export async function saveIdentityVerification(payload: {
   issueDate: string;
   expiryDate: string;
   issuingCountry: string;
-}): Promise<{ nextRoute: string; application: OnboardingApplication }> {
+}): Promise<{ application: OnboardingApplication; nextRoute: string }> {
   const res = await fetch('/api/onboarding/identity-verification', {
-    method: 'PUT',
+    method: 'POST',
     headers: customerHeaders(),
     body: JSON.stringify(payload),
   });
@@ -328,9 +315,9 @@ export async function saveAccountConfiguration(payload: {
   emailAlerts: boolean;
   smsAlerts: boolean;
   acceptedTerms: boolean;
-}): Promise<{ nextRoute: string; application: OnboardingApplication }> {
+}): Promise<{ application: OnboardingApplication; nextRoute: string }> {
   const res = await fetch('/api/onboarding/account-configuration', {
-    method: 'PUT',
+    method: 'POST',
     headers: customerHeaders(),
     body: JSON.stringify(payload),
   });
@@ -340,11 +327,11 @@ export async function saveAccountConfiguration(payload: {
 export async function saveSecuritySetup(payload: {
   password: string;
   confirmPassword: string;
-  transactionPin: string;
-  confirmTransactionPin: string;
-}): Promise<{ nextRoute: string; application: OnboardingApplication }> {
+  pin: string;
+  confirmPin: string;
+}): Promise<{ application: OnboardingApplication; nextRoute: string }> {
   const res = await fetch('/api/onboarding/security-setup', {
-    method: 'PUT',
+    method: 'POST',
     headers: customerHeaders(),
     body: JSON.stringify(payload),
   });
@@ -373,30 +360,16 @@ export async function fundDemoAccount(payload: {
   return parseApiResponse(res);
 }
 
-// --- Administrator Onboarding & Drive APIs ---
-export async function fetchAdminOnboardingSettings(
-  firebaseIdToken: string
-): Promise<AdminOnboardingSettings> {
-  const res = await fetch('/api/onboarding/admin/settings', {
-    headers: { Authorization: `Bearer ${firebaseIdToken}` },
-  });
-  return parseApiResponse(res);
-}
-
+// ── Admin Onboarding API (Cloudflare D1 + R2) ─────────────────────────────────
 export async function updateAdminVerificationTimer(
-  firebaseIdToken: string,
+  adminToken: string,
   payload: { verificationDurationSeconds: number; recalculatePending: boolean }
-): Promise<{
-  verificationDurationSeconds: number;
-  updatedAt: number;
-  updatedBy: string;
-  updatedPendingCount: number;
-}> {
+): Promise<{ settings: { verificationDurationSeconds: number; updatedAt: number } }> {
   const res = await fetch('/api/onboarding/admin/settings', {
-    method: 'PUT',
+    method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${firebaseIdToken}`,
+      Authorization: `Bearer ${adminToken}`,
     },
     body: JSON.stringify(payload),
   });
@@ -404,64 +377,47 @@ export async function updateAdminVerificationTimer(
 }
 
 export async function fetchAdminApplications(
-  firebaseIdToken: string
+  adminToken: string
 ): Promise<AdminApplicationsResponse> {
   const res = await fetch('/api/onboarding/admin/applications', {
-    headers: { Authorization: `Bearer ${firebaseIdToken}` },
+    headers: { Authorization: `Bearer ${adminToken}` },
   });
   return parseApiResponse(res);
 }
 
 export async function fetchAdminDocumentBlobUrl(
-  firebaseIdToken: string,
+  adminToken: string,
   appId: string,
   side: 'front' | 'back'
 ): Promise<string> {
   const res = await fetch(
     `/api/onboarding/admin/applications/${encodeURIComponent(appId)}/document/${side}`,
     {
-      headers: { Authorization: `Bearer ${firebaseIdToken}` },
+      headers: { Authorization: `Bearer ${adminToken}` },
     }
   );
   if (!res.ok) {
-    throw new Error('Unable to load uploaded document.');
+    throw new Error('Unable to load uploaded document from R2.');
   }
   const blob = await res.blob();
   return URL.createObjectURL(blob);
 }
 
 export async function updateAdminApplicationStatus(
-  firebaseIdToken: string,
+  adminToken: string,
   appId: string,
   payload: { status: ApplicationStatus; note: string }
 ): Promise<{ application: OnboardingApplication }> {
   const res = await fetch(
     `/api/onboarding/admin/applications/${encodeURIComponent(appId)}/status`,
     {
-      method: 'PATCH',
+      method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${firebaseIdToken}`,
+        Authorization: `Bearer ${adminToken}`,
       },
       body: JSON.stringify(payload),
     }
   );
-  return parseApiResponse(res);
-}
-
-export async function triggerAdminDriveSync(
-  firebaseIdToken: string,
-  driveAccessToken: string,
-  appId?: string
-): Promise<DriveSyncResponse> {
-  const res = await fetch('/api/onboarding/admin/drive/sync', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${firebaseIdToken}`,
-      'X-Google-Drive-Token': driveAccessToken,
-    },
-    body: JSON.stringify(appId ? { appId } : {}),
-  });
   return parseApiResponse(res);
 }

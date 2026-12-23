@@ -16,9 +16,8 @@ import {
   User,
   Wallet,
 } from 'lucide-react';
-import { useFirebaseAuth } from '../../context/FirebaseAuthContext';
+import { useAuth } from '../../context/AuthContext';
 import { useBankingProfile } from '../../context/BankingProfileContext';
-import { signInWithGoogle, signOutUser } from '../../lib/firebase';
 import {
   bankingApi,
   createIdempotencyKey,
@@ -47,7 +46,7 @@ interface CustomerPortalProps {
 }
 
 export function CustomerPortal({ onExitPortal, onOpenAdmin }: CustomerPortalProps) {
-  const { authReady, user, isAdmin: isFirestoreAdmin } = useFirebaseAuth();
+  const { authReady, user, isAdmin: isFirestoreAdmin, signIn, signUp, signOut } = useAuth();
   const {
     authMe,
     loading: profileLoading,
@@ -64,6 +63,11 @@ export function CustomerPortal({ onExitPortal, onOpenAdmin }: CustomerPortalProp
   const [dataLoading, setDataLoading] = useState(false);
   const [dataError, setDataError] = useState<string | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
+  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
+  const [authName, setAuthName] = useState('');
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
 
   // Open new account modal/form
   const [showOpenAccount, setShowOpenAccount] = useState(false);
@@ -151,12 +155,19 @@ export function CustomerPortal({ onExitPortal, onOpenAdmin }: CustomerPortalProp
     }
   }, [authMe]);
 
-  async function handleSignIn() {
+  async function handlePortalAuth(e: FormEvent) {
+    e.preventDefault();
+    setAuthError(null);
     setAuthBusy(true);
     try {
-      await signInWithGoogle();
-    } catch {
-      // ignore popup close
+      if (authMode === 'login') {
+        await signIn(authEmail.trim().toLowerCase(), authPassword);
+      } else {
+        await signUp(authName.trim(), authEmail.trim().toLowerCase(), authPassword);
+      }
+      setAuthPassword('');
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Unable to sign in.');
     } finally {
       setAuthBusy(false);
     }
@@ -335,21 +346,78 @@ export function CustomerPortal({ onExitPortal, onOpenAdmin }: CustomerPortalProp
               Customer Online Banking
             </h1>
             <p className="text-sm text-[#667085] leading-relaxed">
-              Sign in with your verified Google account to view your USD, EUR, and GBP balances, initiate transfers, and inspect your transaction ledger.
+              Sign in with your email and password to view your USD, EUR, and GBP balances, initiate transfers, and inspect your transaction ledger.
             </p>
           </div>
-          <button
-            type="button"
-            disabled={authBusy}
-            onClick={() => void handleSignIn()}
-            className="w-full py-3 px-4 text-sm font-semibold text-white bg-[#102B50] rounded-md hover:bg-[#2457A7] disabled:opacity-60 transition-colors"
-          >
-            {authBusy ? 'Signing in...' : 'Sign In with Google'}
-          </button>
+          <form onSubmit={handlePortalAuth} className="space-y-3">
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => { setAuthMode('login'); setAuthError(null); }}
+                className={`flex-1 py-2 text-xs font-semibold rounded-md border ${
+                  authMode === 'login'
+                    ? 'bg-[#102B50] text-white border-[#102B50]'
+                    : 'bg-[#F4F6F8] text-[#102B50] border-[#E2E7ED]'
+                }`}
+              >
+                Sign In
+              </button>
+              <button
+                type="button"
+                onClick={() => { setAuthMode('register'); setAuthError(null); }}
+                className={`flex-1 py-2 text-xs font-semibold rounded-md border ${
+                  authMode === 'register'
+                    ? 'bg-[#102B50] text-white border-[#102B50]'
+                    : 'bg-[#F4F6F8] text-[#102B50] border-[#E2E7ED]'
+                }`}
+              >
+                Create Account
+              </button>
+            </div>
+            {authMode === 'register' && (
+              <input
+                type="text"
+                required
+                value={authName}
+                onChange={(e) => setAuthName(e.target.value)}
+                placeholder="Full Name (e.g. James Arthur Bennett)"
+                className="w-full h-10 px-3 rounded-md border border-[#D0D7DE] text-sm focus:outline-none focus:border-[#2457A7]"
+              />
+            )}
+            <input
+              type="email"
+              required
+              value={authEmail}
+              onChange={(e) => setAuthEmail(e.target.value)}
+              placeholder="Email address"
+              className="w-full h-10 px-3 rounded-md border border-[#D0D7DE] text-sm focus:outline-none focus:border-[#2457A7]"
+            />
+            <input
+              type="password"
+              required
+              minLength={8}
+              value={authPassword}
+              onChange={(e) => setAuthPassword(e.target.value)}
+              placeholder={authMode === 'register' ? 'Password (min 8 characters)' : 'Password'}
+              className="w-full h-10 px-3 rounded-md border border-[#D0D7DE] text-sm focus:outline-none focus:border-[#2457A7]"
+            />
+            {authError && (
+              <p className="text-xs text-[#DC2626] bg-[#DC2626]/10 border border-[#DC2626]/20 rounded-md px-3 py-2">
+                {authError}
+              </p>
+            )}
+            <button
+              type="submit"
+              disabled={authBusy}
+              className="w-full py-3 px-4 text-sm font-semibold text-white bg-[#102B50] rounded-md hover:bg-[#2457A7] disabled:opacity-60 transition-colors"
+            >
+              {authBusy ? 'Please wait...' : authMode === 'login' ? 'Sign In' : 'Create Account'}
+            </button>
+          </form>
         </div>
 
         <p className="text-center text-xs text-[#667085]">
-          Cytitrustfund Bank Plc · Academic Banking Simulation
+          Cytitrustfund Bank Plc · Cloudflare D1 &amp; R2
         </p>
       </div>
     );
@@ -378,7 +446,7 @@ export function CustomerPortal({ onExitPortal, onOpenAdmin }: CustomerPortalProp
           </div>
           <p className="text-sm text-[#667085] leading-relaxed">
             {profileError ||
-              'Your session is authenticated with Firebase, but the Django banking API server is not reachable right now. Real balances and ledger records are only served when the Django & PostgreSQL backend is running.'}
+              'Your session is authenticated with Cloudflare D1, and balances are served from the built-in D1 API while the optional Django backend is offline.'}
           </p>
           <div className="flex flex-wrap gap-3 pt-2">
             <button
@@ -471,7 +539,7 @@ export function CustomerPortal({ onExitPortal, onOpenAdmin }: CustomerPortalProp
             )}
             <button
               type="button"
-              onClick={() => void signOutUser()}
+              onClick={() => void signOut()}
               className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-200 hover:text-white"
             >
               <LogOut className="w-3.5 h-3.5" aria-hidden="true" />

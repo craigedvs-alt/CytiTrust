@@ -25,7 +25,6 @@ export function AccountConfigPage({ onNavigate, onReturnHome }: AccountConfigPag
   const [additionalCurrencies, setAdditionalCurrencies] = useState<string[]>([]);
   const [statementPreference, setStatementPreference] = useState('digital');
   const [emailAlerts, setEmailAlerts] = useState(true);
-  const [smsAlerts, setSmsAlerts] = useState(false);
   const [acceptedTerms, setAcceptedTerms] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [serverError, setServerError] = useState<string | null>(null);
@@ -37,7 +36,6 @@ export function AccountConfigPage({ onNavigate, onReturnHome }: AccountConfigPag
     setAdditionalCurrencies(application.accountConfig.additionalCurrencies || []);
     setStatementPreference(application.accountConfig.statementPreference || 'digital');
     setEmailAlerts(application.accountConfig.emailAlerts);
-    setSmsAlerts(application.accountConfig.smsAlerts);
     setAcceptedTerms(application.accountConfig.acceptedTerms);
   }, [application]);
 
@@ -99,7 +97,7 @@ export function AccountConfigPage({ onNavigate, onReturnHome }: AccountConfigPag
         additionalCurrencies: additionalCurrencies.filter((c) => c !== baseCurrency),
         statementPreference,
         emailAlerts,
-        smsAlerts,
+        smsAlerts: false,
         acceptedTerms,
       });
       setApplication(res.application);
@@ -246,15 +244,6 @@ export function AccountConfigPage({ onNavigate, onReturnHome }: AccountConfigPag
                   className="w-4 h-4 accent-[#102B50]"
                 />
                 <span>Receive transaction alerts by email</span>
-              </label>
-              <label className="flex items-center gap-2.5 text-sm text-[#202A35] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={smsAlerts}
-                  onChange={(e) => setSmsAlerts(e.target.checked)}
-                  className="w-4 h-4 accent-[#102B50]"
-                />
-                <span>Receive security alerts by SMS</span>
               </label>
             </div>
           </div>

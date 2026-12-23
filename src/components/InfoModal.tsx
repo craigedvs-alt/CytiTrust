@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { X } from 'lucide-react';
-import { useFirebaseAuth } from '../context/FirebaseAuthContext';
-import { signInWithGoogle } from '../lib/firebase';
+import { useAuth } from '../context/AuthContext';
+import { isTurnstileEnabled, TurnstileWidget } from './TurnstileWidget';
 
 export type ModalKind =
   | 'signin'
@@ -32,32 +32,27 @@ const MODAL_CONTENT: Record<
     subtitle: 'Digital Banking Access',
     title: 'Online Banking Sign In',
     body: [
-      'Sign in with your Google account to open the Customer Banking Portal, review your segregated USD, EUR, and GBP balances, initiate transfers, and track ledger statements.',
-    ],
-    bullets: [
-      'Supported account currencies: USD, EUR, and GBP',
-      'Maker-checker approval workflow backed by double-entry ledger records',
+      'Sign in with your email and password to open the Customer Banking Portal, review your segregated USD, EUR, and GBP balances, initiate transfers, and track statements.',
     ],
   },
   'open-account': {
     subtitle: 'Account Onboarding',
     title: 'Open an Account with Cytitrustfund Bank Plc',
     body: [
-      'Cytitrustfund Bank Plc offers Personal Banking and Multi-Currency accounts denominated exclusively in United States Dollars (USD), Euros (EUR), and British Pounds (GBP).',
-      'Sign in with Google below to register your customer profile and open your first multi-currency account.',
+      'Cytitrustfund Bank Plc offers Personal Banking and Multi-Currency accounts denominated in United States Dollars (USD), Euros (EUR), and British Pounds (GBP).',
+      'Create an instant portal login below or complete the full guided onboarding application.',
     ],
     bullets: [
-      'Dedicated customer profile with unique CTF-YYYY-XXXX reference',
-      'Segregated USD, EUR, and GBP accounts starting at 0.00 balance',
-      'Customer-to-customer transfers and full statement history tracking',
+      'Segregated USD, EUR, and GBP multi-currency accounts',
+      'Stored securely on Cloudflare D1 with encrypted document storage in R2',
     ],
   },
   faq: {
     subtitle: 'Help Centre',
     title: 'Frequently Asked Questions',
     body: [
-      'Which currencies does Cytitrustfund Bank Plc support? Accounts are offered exclusively in United States Dollars (USD), Euros (EUR), and British Pounds (GBP).',
-      'How are transactions processed? Customer transfers and administrative credit or debit entries enter Pending Approval status until independently authorized by a Transaction Approver.',
+      'Which currencies does Cytitrustfund Bank Plc support? Accounts are offered in United States Dollars (USD), Euros (EUR), and British Pounds (GBP).',
+      'How are transactions processed? Customer transfers and administrative credit or debit entries enter Pending Approval status until reviewed by an administrator.',
     ],
   },
   contact: {
@@ -71,14 +66,14 @@ const MODAL_CONTENT: Record<
     subtitle: 'Legal Information',
     title: 'Privacy Policy',
     body: [
-      'Authenticated sessions store your verified account profile, multi-currency ledger records, audit trail, and live support messages under strict role-based access controls.',
+      'Authenticated sessions store your account profile, multi-currency ledger records, uploaded identity documents, and support messages securely inside Cloudflare D1 and R2 under strict access controls.',
     ],
   },
   terms: {
     subtitle: 'Legal Information',
     title: 'Terms and Conditions',
     body: [
-      'Cytitrustfund Bank Plc is an academic software engineering simulation. Account balances and transactions demonstrate multi-currency banking administration and double-entry accounting.',
+      'Cytitrustfund Bank Plc demonstrates multi-currency banking administration, customer onboarding, and double-entry ledger workflows.',
     ],
   },
 };
@@ -90,17 +85,23 @@ export function InfoModal({
   onOpenCustomerPortal,
   onNavigate,
 }: InfoModalProps) {
-  const { user } = useFirebaseAuth();
+  const { user, signIn, signUp } = useAuth();
+  const [mode, setMode] = useState<'login' | 'register'>('login');
+  const [fullName, setFullName] = useState('');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [turnstileToken, setTurnstileToken] = useState('');
 
   useEffect(() => {
     setErrorMsg(null);
+    setTurnstileToken('');
+    if (kind === 'open-account') setMode('register');
+    if (kind === 'signin') setMode('login');
     if (!kind) return;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        onClose();
-      }
+      if (event.key === 'Escape') onClose();
     };
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
@@ -111,20 +112,27 @@ export function InfoModal({
   const content = MODAL_CONTENT[kind];
   const isAuthModal = kind === 'signin' || kind === 'open-account';
 
-  async function handleClientAccess() {
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
     setErrorMsg(null);
     setLoading(true);
     try {
-      if (!user) {
-        await signInWithGoogle();
+      if (isTurnstileEnabled() && !turnstileToken) {
+        setErrorMsg('Complete the security verification check first.');
+        setLoading(false);
+        return;
       }
+      if (mode === 'login') {
+        await signIn(email.trim().toLowerCase(), password, turnstileToken || undefined);
+      } else {
+        await signUp(fullName.trim(), email.trim().toLowerCase(), password, turnstileToken || undefined);
+      }
+      setPassword('');
+      setTurnstileToken('');
       onClose();
       onOpenCustomerPortal?.();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (!msg.includes('popup-closed-by-user')) {
-        setErrorMsg('Unable to complete sign-in. Please allow popups and try again.');
-      }
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to complete authentication.');
     } finally {
       setLoading(false);
     }
@@ -147,10 +155,7 @@ export function InfoModal({
             <p className="text-xs font-semibold uppercase tracking-[0.12em] text-[#C5A46D] mb-1">
               {content.subtitle}
             </p>
-            <h2
-              id="info-modal-title"
-              className="text-lg font-semibold text-white"
-            >
+            <h2 id="info-modal-title" className="text-lg font-semibold text-white">
               {content.title}
             </h2>
           </div>
@@ -166,10 +171,7 @@ export function InfoModal({
 
         <div className="p-6 space-y-4">
           {content.body.map((paragraph) => (
-            <p
-              key={paragraph}
-              className="text-sm text-[#202A35] leading-relaxed"
-            >
+            <p key={paragraph} className="text-sm text-[#202A35] leading-relaxed">
               {paragraph}
             </p>
           ))}
@@ -177,69 +179,161 @@ export function InfoModal({
           {content.bullets && (
             <ul className="space-y-2 pt-2 border-t border-[#E2E7ED]">
               {content.bullets.map((bullet) => (
-                <li
-                  key={bullet}
-                  className="flex items-start gap-2.5 text-sm text-[#667085]"
-                >
-                  <span
-                    className="w-1.5 h-1.5 rounded-full bg-[#C5A46D] mt-2 shrink-0"
-                    aria-hidden="true"
-                  />
+                <li key={bullet} className="flex items-start gap-2.5 text-sm text-[#667085]">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#C5A46D] mt-2 shrink-0" aria-hidden="true" />
                   <span>{bullet}</span>
                 </li>
               ))}
             </ul>
           )}
 
-          {errorMsg && (
-            <p className="text-xs text-[#DC2626] bg-[#DC2626]/10 border border-[#DC2626]/20 rounded-md px-3 py-2">
-              {errorMsg}
-            </p>
+          {isAuthModal && !user && (
+            <form onSubmit={handleSubmit} className="space-y-3 pt-2 border-t border-[#E2E7ED]">
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => { setMode('login'); setErrorMsg(null); }}
+                  className={`flex-1 py-2 text-xs font-semibold rounded-md border transition-colors ${
+                    mode === 'login'
+                      ? 'bg-[#102B50] text-white border-[#102B50]'
+                      : 'bg-[#F4F6F8] text-[#102B50] border-[#E2E7ED]'
+                  }`}
+                >
+                  Sign In
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setMode('register'); setErrorMsg(null); }}
+                  className={`flex-1 py-2 text-xs font-semibold rounded-md border transition-colors ${
+                    mode === 'register'
+                      ? 'bg-[#102B50] text-white border-[#102B50]'
+                      : 'bg-[#F4F6F8] text-[#102B50] border-[#E2E7ED]'
+                  }`}
+                >
+                  Create Account
+                </button>
+              </div>
+
+              {mode === 'register' && (
+                <div>
+                  <label htmlFor="modal-full-name" className="block text-xs font-semibold text-[#102B50] mb-1">
+                    Full Name
+                  </label>
+                  <input
+                    id="modal-full-name"
+                    type="text"
+                    required
+                    value={fullName}
+                    onChange={(e) => setFullName(e.target.value)}
+                    placeholder="e.g. James Arthur Bennett"
+                    className="w-full h-10 px-3 rounded-md border border-[#D0D7DE] text-sm focus:outline-none focus:border-[#2457A7]"
+                  />
+                </div>
+              )}
+
+              <div>
+                <label htmlFor="modal-email" className="block text-xs font-semibold text-[#102B50] mb-1">
+                  Email Address
+                </label>
+                <input
+                  id="modal-email"
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="name@example.com"
+                  className="w-full h-10 px-3 rounded-md border border-[#D0D7DE] text-sm focus:outline-none focus:border-[#2457A7]"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="modal-password" className="block text-xs font-semibold text-[#102B50] mb-1">
+                  Password
+                </label>
+                <input
+                  id="modal-password"
+                  type="password"
+                  required
+                  minLength={8}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder={mode === 'register' ? 'Minimum 8 characters' : 'Enter your password'}
+                  className="w-full h-10 px-3 rounded-md border border-[#D0D7DE] text-sm focus:outline-none focus:border-[#2457A7]"
+                />
+              </div>
+
+              <TurnstileWidget
+                onToken={setTurnstileToken}
+                onReset={() => setTurnstileToken('')}
+              />
+
+              {errorMsg && (
+                <p className="text-xs text-[#DC2626] bg-[#DC2626]/10 border border-[#DC2626]/20 rounded-md px-3 py-2">
+                  {errorMsg}
+                </p>
+              )}
+
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full py-2.5 text-sm font-semibold text-white bg-[#102B50] rounded-md hover:bg-[#2457A7] transition-colors disabled:opacity-60"
+              >
+                {loading
+                  ? 'Please wait...'
+                  : mode === 'login'
+                    ? 'Sign In to Online Banking'
+                    : 'Create Account & Open Portal'}
+              </button>
+            </form>
           )}
 
-          <div className="pt-4 flex flex-wrap items-center justify-end gap-3">
-            {kind === 'signin' && onOpenAdmin && (
-              <button
-                type="button"
-                onClick={onOpenAdmin}
-                className="px-4 py-2.5 text-sm font-semibold text-[#102B50] bg-[#F4F6F8] border border-[#E2E7ED] rounded-md hover:bg-[#E2E7ED]/70 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2457A7]"
-              >
-                Staff Operations Console
-              </button>
-            )}
-
-            {isAuthModal && onNavigate && (
+          {isAuthModal && user && (
+            <div className="pt-2 border-t border-[#E2E7ED] flex items-center justify-between gap-3">
+              <p className="text-xs text-[#667085]">
+                Signed in as <strong className="text-[#102B50]">{user.email}</strong>
+              </p>
               <button
                 type="button"
                 onClick={() => {
                   onClose();
-                  onNavigate(kind === 'signin' ? '/dashboard' : '/register');
+                  onOpenCustomerPortal?.();
                 }}
-                className="px-4 py-2.5 text-sm font-semibold text-[#102B50] bg-[#F4F6F8] border border-[#E2E7ED] rounded-md hover:bg-[#E2E7ED]/70 transition-colors"
+                className="px-4 py-2 text-sm font-semibold text-white bg-[#102B50] rounded-md hover:bg-[#2457A7]"
               >
-                {kind === 'signin' ? 'Email & Password Sign In' : 'Start Account Registration'}
+                Open Portal
               </button>
-            )}
+            </div>
+          )}
 
-            {isAuthModal && (
-              <button
-                type="button"
-                disabled={loading}
-                onClick={() => void handleClientAccess()}
-                className="px-5 py-2.5 text-sm font-semibold text-white bg-[#2457A7] rounded-md hover:bg-[#102B50] disabled:opacity-60 transition-colors"
-              >
-                {loading
-                  ? 'Connecting...'
-                  : user
-                    ? 'Open Customer Portal'
-                    : 'Sign In with Google'}
-              </button>
-            )}
+          <div className="pt-3 flex flex-wrap items-center justify-between gap-3 border-t border-[#E2E7ED]">
+            <div className="flex flex-wrap gap-2">
+              {kind === 'signin' && onOpenAdmin && (
+                <button
+                  type="button"
+                  onClick={onOpenAdmin}
+                  className="px-3.5 py-2 text-xs font-semibold text-[#102B50] bg-[#F4F6F8] border border-[#E2E7ED] rounded-md hover:bg-[#E2E7ED]/70 transition-colors"
+                >
+                  Admin Console
+                </button>
+              )}
+              {isAuthModal && onNavigate && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onNavigate(kind === 'signin' ? '/dashboard' : '/register');
+                  }}
+                  className="px-3.5 py-2 text-xs font-semibold text-[#2457A7] hover:text-[#102B50] transition-colors"
+                >
+                  {kind === 'signin' ? 'View Onboarding Application' : 'Full Onboarding Form →'}
+                </button>
+              )}
+            </div>
 
             <button
               type="button"
               onClick={onClose}
-              className="px-5 py-2.5 text-sm font-semibold text-white bg-[#102B50] rounded-md hover:bg-[#2457A7] transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#102B50]"
+              className="px-4 py-2 text-xs font-semibold text-[#667085] hover:text-[#102B50]"
             >
               Close
             </button>

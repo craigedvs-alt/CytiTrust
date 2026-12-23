@@ -6,7 +6,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { useFirebaseAuth } from './FirebaseAuthContext';
+import { useAuth } from './AuthContext';
 import {
   bankingApi,
   BankingApiError,
@@ -36,7 +36,7 @@ const BankingProfileContext = createContext<BankingProfileContextValue>({
 });
 
 export function BankingProfileProvider({ children }: { children: ReactNode }) {
-  const { authReady, user } = useFirebaseAuth();
+  const { authReady, user } = useAuth();
   const [authMe, setAuthMe] = useState<AuthMeResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);

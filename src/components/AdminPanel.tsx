@@ -7,14 +7,6 @@ import {
   type KeyboardEvent,
 } from 'react';
 import {
-  collection,
-  limit,
-  onSnapshot,
-  orderBy,
-  query,
-  type Timestamp,
-} from 'firebase/firestore';
-import {
   ArrowLeft,
   BarChart3,
   CheckCircle2,
@@ -39,17 +31,13 @@ import {
   Users,
   Wallet,
 } from 'lucide-react';
-import { useFirebaseAuth } from '../context/FirebaseAuthContext';
+import { useAuth } from '../context/AuthContext';
 import { useBankingProfile } from '../context/BankingProfileContext';
-import {
-  db,
-  handleFirestoreError,
-  OperationType,
-  signInWithGoogle,
-  signOutUser,
-} from '../lib/firebase';
+import { getAuthStatus } from '../lib/cloudflareClient';
 import {
   CHAT_LIMITS,
+  fetchChatThreads,
+  fetchThreadMessages,
   markAdminThreadRead,
   sendAdminReply,
   updateAdminThreadStatus,
@@ -69,7 +57,12 @@ import { FirestoreApprovalsView } from './admin/FirestoreApprovalsView';
 import { FirestoreAccountsView } from './admin/FirestoreAccountsView';
 import { OnboardingAdminView } from './admin/OnboardingAdminView';
 import { HorizontalScrollRow } from './HorizontalScrollRow';
-import type { BankAccount, BankTransaction } from '../lib/bankingService';
+import {
+  fetchAllAdminAccounts,
+  fetchAllAdminTransactions,
+  type BankAccount,
+  type BankTransaction,
+} from '../lib/bankingService';
 
 type AdminModule =
   | 'dashboard'
@@ -91,10 +84,10 @@ interface AdminPanelProps {
   onOpenCustomerPortal?: () => void;
 }
 
-function formatTimestamp(ts: Timestamp | null): string {
+function formatTimestamp(ts: number | null): string {
   if (!ts) return '--:--';
   try {
-    const date = ts.toDate();
+    const date = new Date(ts);
     const now = new Date();
     const sameDay =
       date.getFullYear() === now.getFullYear() &&
@@ -134,8 +127,15 @@ const CANNED_REPLIES = [
 ];
 
 export function AdminPanel({ onExitAdmin, onOpenCustomerPortal }: AdminPanelProps) {
-  const { authReady, user, isAdmin: isFirestoreChatAdmin, adminCheckPending } =
-    useFirebaseAuth();
+  const {
+    authReady,
+    user,
+    isAdmin: isFirestoreChatAdmin,
+    adminCheckPending,
+    adminSignIn,
+    claimInitialAdmin,
+    signOut,
+  } = useAuth();
   const {
     authMe,
     loading: profileLoading,
@@ -158,6 +158,10 @@ export function AdminPanel({ onExitAdmin, onOpenCustomerPortal }: AdminPanelProp
   const [sending, setSending] = useState(false);
   const [statusUpdating, setStatusUpdating] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
+  const [adminConfigured, setAdminConfigured] = useState<boolean | null>(null);
+  const [adminEmail, setAdminEmail] = useState('');
+  const [adminName, setAdminName] = useState('Bank Administrator');
+  const [adminPassword, setAdminPassword] = useState('');
   const [errorText, setErrorText] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -169,6 +173,23 @@ export function AdminPanel({ onExitAdmin, onOpenCustomerPortal }: AdminPanelProp
   const [firestoreNotice, setFirestoreNotice] = useState<string | null>(null);
 
   useEffect(() => {
+    let active = true;
+    getAuthStatus()
+      .then((res) => {
+        if (!active) return;
+        setAdminConfigured(res.adminConfigured);
+        if (res.adminEmailHint) setAdminEmail((prev) => prev || res.adminEmailHint || '');
+      })
+      .catch(() => {
+        if (active) setAdminConfigured(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [user]);
+
+  useEffect(() => {
+    let active = true;
     if (!authReady || !user || !isFirestoreChatAdmin) {
       setThreads([]);
       setThreadsLoaded(false);
@@ -179,60 +200,39 @@ export function AdminPanel({ onExitAdmin, onOpenCustomerPortal }: AdminPanelProp
       return;
     }
 
-    const recordListenerError = (error: unknown, path: string) => {
-      try {
-        handleFirestoreError(error, OperationType.LIST, path);
-      } catch (wrapped) {
-        console.error('Firestore listener warning:', wrapped);
-      }
-      const msg = error instanceof Error ? error.message : 'Unable to load records.';
-      setFirestoreNotice(`Live data sync warning (${path}): ${msg}`);
-    };
-
     setFirestoreNotice(null);
 
-    const unsubThreads = onSnapshot(
-      query(collection(db, 'chat_threads'), orderBy('updatedAt', 'desc'), limit(50)),
-      (snapshot) => {
-        setThreads(snapshot.docs.map((d) => d.data() as ChatThread));
+    const loadAll = async () => {
+      try {
+        const [threadRows, accRows, txRows] = await Promise.all([
+          fetchChatThreads(),
+          fetchAllAdminAccounts(),
+          fetchAllAdminTransactions(),
+        ]);
+        if (!active) return;
+        setThreads(threadRows);
         setThreadsLoaded(true);
-      },
-      (error) => {
-        recordListenerError(error, 'chat_threads');
-        setThreadsLoaded(true);
-      }
-    );
-
-    const unsubAccounts = onSnapshot(
-      query(collection(db, 'bank_accounts'), limit(100)),
-      (snapshot) => {
-        const rows = snapshot.docs.map((d) => d.data() as BankAccount);
-        rows.sort((a, b) => a.ownerName.localeCompare(b.ownerName));
-        setBankAccounts(rows);
+        accRows.sort((a, b) => a.ownerName.localeCompare(b.ownerName));
+        setBankAccounts(accRows);
         setBankAccountsLoaded(true);
-      },
-      (error) => {
-        recordListenerError(error, 'bank_accounts');
-        setBankAccountsLoaded(true);
-      }
-    );
-
-    const unsubTransactions = onSnapshot(
-      query(collection(db, 'transactions'), orderBy('createdAt', 'desc'), limit(100)),
-      (snapshot) => {
-        setBankTransactions(snapshot.docs.map((d) => d.data() as BankTransaction));
+        setBankTransactions(txRows);
         setBankTransactionsLoaded(true);
-      },
-      (error) => {
-        recordListenerError(error, 'transactions');
+        setFirestoreNotice(null);
+      } catch (err) {
+        if (!active) return;
+        const msg = err instanceof Error ? err.message : 'Unable to load records from D1.';
+        setFirestoreNotice(msg);
+        setThreadsLoaded(true);
+        setBankAccountsLoaded(true);
         setBankTransactionsLoaded(true);
       }
-    );
+    };
 
+    void loadAll();
+    const timer = window.setInterval(() => void loadAll(), 5000);
     return () => {
-      unsubThreads();
-      unsubAccounts();
-      unsubTransactions();
+      active = false;
+      window.clearInterval(timer);
     };
   }, [authReady, user, isFirestoreChatAdmin]);
 
@@ -282,30 +282,28 @@ export function AdminPanel({ onExitAdmin, onOpenCustomerPortal }: AdminPanelProp
   );
 
   useEffect(() => {
+    let active = true;
     if (!authReady || !user || !isFirestoreChatAdmin || !selectedThreadId) {
       setMessages([]);
       return;
     }
 
-    const path = `chat_threads/${selectedThreadId}/messages`;
-    const q = query(collection(db, path), orderBy('createdAt', 'asc'), limit(200));
+    const loadMessages = () => {
+      fetchThreadMessages(selectedThreadId)
+        .then((rows) => {
+          if (active) setMessages(rows);
+        })
+        .catch(() => {
+          if (active) setErrorText('Unable to load thread messages right now.');
+        });
+    };
 
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        setMessages(snapshot.docs.map((d) => d.data() as ChatMessage));
-      },
-      (error) => {
-        try {
-          handleFirestoreError(error, OperationType.LIST, path);
-        } catch (wrapped) {
-          console.error('Messages listener warning:', wrapped);
-        }
-        setErrorText('Unable to load thread messages right now.');
-      }
-    );
-
-    return unsubscribe;
+    loadMessages();
+    const timer = window.setInterval(loadMessages, 4000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
   }, [authReady, user, isFirestoreChatAdmin, selectedThreadId]);
 
   useEffect(() => {
@@ -319,23 +317,24 @@ export function AdminPanel({ onExitAdmin, onOpenCustomerPortal }: AdminPanelProp
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, selectedThreadId]);
 
-  async function handleGoogleSignIn() {
+  async function handleAdminAuthSubmit(e: FormEvent) {
+    e.preventDefault();
     setErrorText(null);
     setAuthLoading(true);
     try {
-      await signInWithGoogle();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to sign in with Google.';
-      if (msg.includes('popup-closed-by-user')) {
-        return;
-      }
-      if (msg.includes('popup-blocked')) {
-        setErrorText('Popup was blocked by the browser. Please allow popups for this site and click Sign in again.');
-      } else if (msg.includes('unauthorized-domain')) {
-        setErrorText('This preview domain is not yet authorized in Firebase Authentication.');
+      if (adminConfigured === false) {
+        await claimInitialAdmin(
+          adminEmail.trim().toLowerCase(),
+          adminName.trim() || 'Bank Administrator',
+          adminPassword
+        );
+        setAdminConfigured(true);
       } else {
-        setErrorText(`Sign-in did not complete (${msg}). Please try again.`);
+        await adminSignIn(adminEmail.trim().toLowerCase(), adminPassword);
       }
+      setAdminPassword('');
+    } catch (err) {
+      setErrorText(err instanceof Error ? err.message : 'Unable to authenticate administrator.');
     } finally {
       setAuthLoading(false);
     }
@@ -423,10 +422,14 @@ export function AdminPanel({ onExitAdmin, onOpenCustomerPortal }: AdminPanelProp
               <ShieldCheck className="w-5 h-5" aria-hidden="true" />
             </div>
             <h1 className="text-xl font-semibold text-white">
-              Staff &amp; Administrator Sign In
+              {adminConfigured === false
+                ? 'First-Run Administrator Setup'
+                : 'Administrator Sign In'}
             </h1>
             <p className="text-sm text-slate-400 leading-relaxed">
-              Sign in with an authorized bank staff Google account to access customer accounts, double-entry ledger operations, approvals, audit logs, and live support.
+              {adminConfigured === false
+                ? 'No administrator password has been configured yet. Create your initial admin credentials now — they will be hashed and locked in Cloudflare D1.'
+                : 'Sign in with your administrator email and password to manage accounts, transactions, onboarding records in R2, and support chat.'}
             </p>
           </div>
 
@@ -436,18 +439,67 @@ export function AdminPanel({ onExitAdmin, onOpenCustomerPortal }: AdminPanelProp
             </p>
           )}
 
-          <button
-            type="button"
-            disabled={authLoading}
-            onClick={() => void handleGoogleSignIn()}
-            className="w-full py-3 px-4 text-sm font-semibold text-white bg-[#2563EB] rounded-md hover:bg-[#1D4ED8] disabled:opacity-60 transition-colors"
-          >
-            {authLoading ? 'Signing in...' : 'Sign in with Google'}
-          </button>
+          <form onSubmit={handleAdminAuthSubmit} className="space-y-3">
+            {adminConfigured === false && (
+              <div className="space-y-1">
+                <label htmlFor="admin-name-input" className="block text-xs font-medium text-slate-300">
+                  Administrator Name
+                </label>
+                <input
+                  id="admin-name-input"
+                  type="text"
+                  required
+                  value={adminName}
+                  onChange={(e) => setAdminName(e.target.value)}
+                  className="w-full h-10 px-3 rounded-md bg-[#0B111A] border border-[#1E293B] text-sm text-white focus:outline-none focus:border-[#38BDF8]"
+                />
+              </div>
+            )}
+            <div className="space-y-1">
+              <label htmlFor="admin-email-input" className="block text-xs font-medium text-slate-300">
+                Administrator Email
+              </label>
+              <input
+                id="admin-email-input"
+                type="email"
+                required
+                value={adminEmail}
+                onChange={(e) => setAdminEmail(e.target.value)}
+                placeholder="admin@cytitrustfund.local"
+                className="w-full h-10 px-3 rounded-md bg-[#0B111A] border border-[#1E293B] text-sm text-white focus:outline-none focus:border-[#38BDF8]"
+              />
+            </div>
+            <div className="space-y-1">
+              <label htmlFor="admin-password-input" className="block text-xs font-medium text-slate-300">
+                {adminConfigured === false ? 'Create Admin Password (min 8 chars)' : 'Password'}
+              </label>
+              <input
+                id="admin-password-input"
+                type="password"
+                required
+                minLength={8}
+                value={adminPassword}
+                onChange={(e) => setAdminPassword(e.target.value)}
+                placeholder={adminConfigured === false ? 'Choose a strong password' : 'Enter password'}
+                className="w-full h-10 px-3 rounded-md bg-[#0B111A] border border-[#1E293B] text-sm text-white focus:outline-none focus:border-[#38BDF8]"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={authLoading}
+              className="w-full py-3 px-4 text-sm font-semibold text-white bg-[#2563EB] rounded-md hover:bg-[#1D4ED8] disabled:opacity-60 transition-colors"
+            >
+              {authLoading
+                ? 'Verifying...'
+                : adminConfigured === false
+                  ? 'Save Admin Credentials & Enter Console'
+                  : 'Sign In to Operations Console'}
+            </button>
+          </form>
         </div>
 
         <div className="max-w-7xl w-full mx-auto text-center text-xs text-slate-500">
-          Cytitrustfund Bank Plc · Academic Banking Administration
+          Cytitrustfund Bank Plc · Powered by Cloudflare D1 &amp; R2
         </div>
       </div>
     );
@@ -497,7 +549,7 @@ export function AdminPanel({ onExitAdmin, onOpenCustomerPortal }: AdminPanelProp
             )}
             <button
               type="button"
-              onClick={() => void signOutUser()}
+              onClick={() => void signOut()}
               className="flex-1 py-2.5 px-4 text-xs font-semibold text-slate-200 bg-[#1E293B] rounded-md hover:bg-slate-700"
             >
               Switch Account
@@ -693,7 +745,7 @@ export function AdminPanel({ onExitAdmin, onOpenCustomerPortal }: AdminPanelProp
             </button>
             <button
               type="button"
-              onClick={() => void signOutUser()}
+              onClick={() => void signOut()}
               className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium text-slate-400 hover:text-white border border-[#1E293B] rounded-md hover:bg-[#1E293B]/60 transition-colors"
             >
               <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
@@ -868,15 +920,15 @@ export function AdminPanel({ onExitAdmin, onOpenCustomerPortal }: AdminPanelProp
           <AdminSettingsView authUser={staffUser} />
         )}
 
-        {/* Module 6: Preserved Firestore Live Support Chat Inbox */}
+        {/* Module 6: Cloudflare D1 Live Support Chat Inbox */}
         {effectiveModule === 'chat' && !isFirestoreChatAdmin && (
           <div className="flex-1 p-6">
             <div className="max-w-lg bg-[#111827] border border-[#1E293B] rounded-md p-6 space-y-2">
               <p className="text-sm font-semibold text-white">
-                Firestore Live Chat Authorization Required
+                Administrator Authorization Required
               </p>
               <p className="text-xs text-slate-400 leading-relaxed">
-                Live support chat threads are stored in Firestore and require the signed-in Google account to be registered in the Firestore administrator allowlist.
+                Live support chat threads are stored in Cloudflare D1 and require an authorized administrator session to view and reply.
               </p>
             </div>
           </div>

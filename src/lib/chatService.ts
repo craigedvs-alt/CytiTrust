@@ -1,14 +1,4 @@
-import type { User } from 'firebase/auth';
-import {
-  collection,
-  doc,
-  increment,
-  serverTimestamp,
-  type Timestamp,
-  updateDoc,
-  writeBatch,
-} from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import { cfFetchJson, type AppUser } from './cloudflareClient';
 
 export const CHAT_LIMITS = {
   maxNameLength: 120,
@@ -30,8 +20,8 @@ export interface ChatThread {
   lastSenderRole: SenderRole;
   unreadForAdmin: number;
   unreadForVisitor: number;
-  createdAt: Timestamp | null;
-  updatedAt: Timestamp | null;
+  createdAt: number | null;
+  updatedAt: number | null;
 }
 
 export interface ChatMessage {
@@ -41,115 +31,34 @@ export interface ChatMessage {
   senderName: string;
   senderRole: SenderRole;
   text: string;
-  createdAt: Timestamp | null;
+  createdAt: number | null;
 }
 
-function clampString(value: string, maxLength: number): string {
-  return value.trim().slice(0, maxLength);
+export async function fetchChatThreads(): Promise<ChatThread[]> {
+  const res = await cfFetchJson<{ threads: ChatThread[] }>('/api/chat/threads');
+  return res.threads;
 }
 
-function assertValidId(id: string, label: string) {
-  if (!id || id.length > 128 || !CHAT_LIMITS.idPattern.test(id)) {
-    throw new Error(`Invalid ${label} identifier.`);
-  }
+export async function fetchThreadMessages(threadId: string): Promise<ChatMessage[]> {
+  const res = await cfFetchJson<{ messages: ChatMessage[] }>(
+    `/api/chat/threads/${encodeURIComponent(threadId)}/messages`
+  );
+  return res.messages;
 }
 
 export async function sendVisitorMessage(params: {
-  user: User;
+  user?: AppUser;
   existingOpenThreadId: string | null;
   text: string;
 }): Promise<string> {
-  const { user, existingOpenThreadId, text } = params;
-  const cleanText = clampString(text, CHAT_LIMITS.maxMessageLength);
-  if (!cleanText) {
-    throw new Error('Message cannot be empty.');
-  }
-  if (!user.email || !user.emailVerified) {
-    throw new Error('A verified Google account is required to send messages.');
-  }
-
-  assertValidId(user.uid, 'visitor');
-
-  const visitorEmail = clampString(user.email, CHAT_LIMITS.maxEmailLength);
-  const visitorName = clampString(
-    user.displayName || visitorEmail.split('@')[0] || 'Client',
-    CHAT_LIMITS.maxNameLength
-  );
-
-  const batch = writeBatch(db);
-  const threadsCol = collection(db, 'chat_threads');
-
-  if (!existingOpenThreadId) {
-    const threadRef = doc(threadsCol);
-    const threadId = threadRef.id;
-    const msgRef = doc(collection(db, 'chat_threads', threadId, 'messages'));
-
-    batch.set(threadRef, {
-      threadId,
-      visitorUid: user.uid,
-      visitorName,
-      visitorEmail,
-      status: 'open',
-      lastMessageText: cleanText,
-      lastSenderRole: 'visitor',
-      unreadForAdmin: 1,
-      unreadForVisitor: 0,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-
-    batch.set(msgRef, {
-      messageId: msgRef.id,
-      threadId,
-      senderUid: user.uid,
-      senderName: visitorName,
-      senderRole: 'visitor',
-      text: cleanText,
-      createdAt: serverTimestamp(),
-    });
-
-    try {
-      await batch.commit();
-      return threadId;
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `chat_threads/${threadId}`);
-    }
-  } else {
-    assertValidId(existingOpenThreadId, 'thread');
-    const threadRef = doc(db, 'chat_threads', existingOpenThreadId);
-    const msgRef = doc(
-      collection(db, 'chat_threads', existingOpenThreadId, 'messages')
-    );
-
-    batch.update(threadRef, {
-      lastMessageText: cleanText,
-      lastSenderRole: 'visitor',
-      unreadForAdmin: increment(1),
-      unreadForVisitor: 0,
-      updatedAt: serverTimestamp(),
-    });
-
-    batch.set(msgRef, {
-      messageId: msgRef.id,
-      threadId: existingOpenThreadId,
-      senderUid: user.uid,
-      senderName: visitorName,
-      senderRole: 'visitor',
-      text: cleanText,
-      createdAt: serverTimestamp(),
-    });
-
-    try {
-      await batch.commit();
-      return existingOpenThreadId;
-    } catch (error) {
-      handleFirestoreError(
-        error,
-        OperationType.WRITE,
-        `chat_threads/${existingOpenThreadId}/messages/${msgRef.id}`
-      );
-    }
-  }
+  const res = await cfFetchJson<{ threadId: string }>('/api/chat/threads/message', {
+    method: 'POST',
+    body: {
+      existingOpenThreadId: params.existingOpenThreadId,
+      text: params.text.trim().slice(0, CHAT_LIMITS.maxMessageLength),
+    },
+  });
+  return res.threadId;
 }
 
 export async function markVisitorThreadRead(
@@ -158,70 +67,25 @@ export async function markVisitorThreadRead(
   status: ThreadStatus
 ): Promise<void> {
   if (currentUnread <= 0 || status === 'resolved') return;
-  assertValidId(threadId, 'thread');
-
-  const path = `chat_threads/${threadId}`;
-  try {
-    await updateDoc(doc(db, 'chat_threads', threadId), {
-      unreadForVisitor: 0,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
+  await cfFetchJson(`/api/chat/threads/${encodeURIComponent(threadId)}/read`, {
+    method: 'POST',
+  });
 }
 
 export async function sendAdminReply(params: {
-  adminUser: User;
+  adminUser?: AppUser;
   threadId: string;
   text: string;
 }): Promise<void> {
-  const { adminUser, threadId, text } = params;
-  const cleanText = clampString(text, CHAT_LIMITS.maxMessageLength);
-  if (!cleanText) {
-    throw new Error('Reply cannot be empty.');
-  }
-
-  assertValidId(threadId, 'thread');
-  assertValidId(adminUser.uid, 'admin');
-
-  const adminName = clampString(
-    adminUser.displayName || 'Cytitrustfund Support Admin',
-    CHAT_LIMITS.maxNameLength
+  await cfFetchJson(
+    `/api/chat/admin/threads/${encodeURIComponent(params.threadId)}/reply`,
+    {
+      method: 'POST',
+      body: {
+        text: params.text.trim().slice(0, CHAT_LIMITS.maxMessageLength),
+      },
+    }
   );
-
-  const batch = writeBatch(db);
-  const threadRef = doc(db, 'chat_threads', threadId);
-  const msgRef = doc(collection(db, 'chat_threads', threadId, 'messages'));
-
-  batch.update(threadRef, {
-    status: 'open',
-    lastMessageText: cleanText,
-    lastSenderRole: 'admin',
-    unreadForAdmin: 0,
-    unreadForVisitor: increment(1),
-    updatedAt: serverTimestamp(),
-  });
-
-  batch.set(msgRef, {
-    messageId: msgRef.id,
-    threadId,
-    senderUid: adminUser.uid,
-    senderName: adminName,
-    senderRole: 'admin',
-    text: cleanText,
-    createdAt: serverTimestamp(),
-  });
-
-  try {
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(
-      error,
-      OperationType.WRITE,
-      `chat_threads/${threadId}/messages/${msgRef.id}`
-    );
-  }
 }
 
 export async function markAdminThreadRead(
@@ -229,33 +93,23 @@ export async function markAdminThreadRead(
   currentUnread: number
 ): Promise<void> {
   if (currentUnread <= 0) return;
-  assertValidId(threadId, 'thread');
-
-  const path = `chat_threads/${threadId}`;
-  try {
-    await updateDoc(doc(db, 'chat_threads', threadId), {
-      unreadForAdmin: 0,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
+  await cfFetchJson(
+    `/api/chat/admin/threads/${encodeURIComponent(threadId)}/read`,
+    {
+      method: 'POST',
+    }
+  );
 }
 
 export async function updateAdminThreadStatus(
   threadId: string,
   status: ThreadStatus
 ): Promise<void> {
-  assertValidId(threadId, 'thread');
-
-  const path = `chat_threads/${threadId}`;
-  try {
-    await updateDoc(doc(db, 'chat_threads', threadId), {
-      status,
-      unreadForAdmin: 0,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
+  await cfFetchJson(
+    `/api/chat/admin/threads/${encodeURIComponent(threadId)}/status`,
+    {
+      method: 'PATCH',
+      body: { status },
+    }
+  );
 }

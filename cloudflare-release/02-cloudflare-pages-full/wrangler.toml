@@ -1,0 +1,32 @@
+name = "cytitrustfund-bank-plc"
+compatibility_date = "2025-01-01"
+pages_build_output_dir = "dist"
+
+# Cloudflare D1 Database Binding (replace database_id after creating your D1 DB)
+# Create with: npx wrangler d1 create cytitrustfund-db
+[[d1_databases]]
+binding = "DB"
+database_name = "cytitrustfund-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+# Cloudflare R2 Object Storage Bucket Binding (for KYC & customer documents)
+# Create with: npx wrangler r2 bucket create cytitrustfund-files
+[[r2_buckets]]
+binding = "FILES_BUCKET"
+bucket_name = "cytitrustfund-files"
+
+# Secrets to configure securely in Cloudflare (do NOT put secrets in this file):
+#   npx wrangler pages secret put SESSION_SECRET
+#   npx wrangler pages secret put ADMIN_PASSWORD
+#   npx wrangler pages secret put ADMIN_EMAIL
+#
+# Optional free-tier API secrets:
+#   npx wrangler pages secret put TURNSTILE_SECRET_KEY   # Cloudflare Turnstile (free)
+#   npx wrangler pages secret put RESEND_API_KEY         # Resend email (free tier, no card)
+#   npx wrangler pages secret put EMAIL_FROM             # Verified sender email address
+#
+# Live FX rates use the free, keyless ECB Frankfurter API (no secret required).
+#
+# Optional public build-time variables in Cloudflare Pages dashboard:
+#   VITE_TURNSTILE_SITE_KEY = ""
+#   VITE_BANKING_API_URL = ""

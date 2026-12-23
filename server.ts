@@ -1,44 +1,38 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import express, { type Request, type Response, type NextFunction } from 'express';
+import express, { type Request, type Response } from 'express';
 
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
-// Load Firebase client config (public web identifiers only, no private secrets)
-const firebaseConfigPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-const firebaseConfig = JSON.parse(fs.readFileSync(firebaseConfigPath, 'utf8')) as {
-  projectId: string;
-  apiKey: string;
-  firestoreDatabaseId?: string;
-};
-
-const ADMIN_BOOTSTRAP_EMAIL = 'craigedvs@gmail.com';
-const DESIGNATED_DRIVE_ACCOUNT = 'cragedvs@gmail.com';
-const MASTER_DRIVE_FOLDER_NAME = 'CYTITRUSTFUND CUSTOMER REGISTRATION RECORDS';
-
+// Local dev/preview storage mirroring Cloudflare D1 (JSON tables) + R2 (local object folder)
 const DATA_DIR = path.resolve(process.cwd(), '.data');
-const STORE_PATH = path.resolve(DATA_DIR, 'onboarding-store.json');
-const UPLOADS_ROOT = path.resolve(DATA_DIR, 'uploads');
+const DB_PATH = path.resolve(DATA_DIR, 'cloudflare-local-db.json');
+const LEGACY_ONBOARDING_PATH = path.resolve(DATA_DIR, 'onboarding-store.json');
+const R2_DIR = path.resolve(DATA_DIR, 'r2-bucket');
+fs.mkdirSync(R2_DIR, { recursive: true });
 
-fs.mkdirSync(UPLOADS_ROOT, { recursive: true });
-
-// Session signing key — read from env or fall back to strong ephemeral random key in memory
+// Ephemeral in-memory fallback if SESSION_SECRET is unset
 const SESSION_SECRET =
+  (process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim()) ||
   (process.env.ONBOARDING_SESSION_SECRET && process.env.ONBOARDING_SESSION_SECRET.trim()) ||
   crypto.randomBytes(32).toString('hex');
 
-const TOKEN_TTL_MS = 1000 * 60 * 60 * 24; // 24 hours
-const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB
+const DEFAULT_ADMIN_EMAIL = 'admin@cytitrustfund.local';
+const TOKEN_TTL_MS = 1000 * 60 * 60 * 24;
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
+const MAX_TX_AMOUNT = 100_000_000;
+const MAX_BALANCE = 1_000_000_000;
 const ALLOWED_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.pdf']);
-const ALLOWED_MIME_TYPES = new Set([
-  'image/jpeg',
-  'image/jpg',
-  'image/png',
-  'application/pdf',
-]);
+const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'application/pdf']);
 
+type Role = 'customer' | 'admin';
+type CurrencyCode = 'USD' | 'EUR' | 'GBP';
+type AccountStatus = 'active' | 'under_review' | 'restricted';
+type TransactionDirection = 'credit' | 'debit';
+type TransactionCategory = 'transfer' | 'deposit' | 'withdrawal' | 'adjustment' | 'fee';
+type TransactionStatus = 'pending' | 'approved' | 'declined';
 type OnboardingStage =
   | 'registration'
   | 'personal_information'
@@ -47,7 +41,6 @@ type OnboardingStage =
   | 'security_setup'
   | 'account_verification'
   | 'completed';
-
 type ApplicationStatus =
   | 'APPLICATION STARTED'
   | 'INFORMATION SUBMITTED'
@@ -56,46 +49,95 @@ type ApplicationStatus =
   | 'APPROVED'
   | 'REJECTED';
 
-interface UploadedDocMeta {
-  side: 'front' | 'back';
-  originalName: string;
-  storedFileName: string;
-  mimeType: string;
-  sizeBytes: number;
-  uploadedAt: number;
-  driveFileId: string | null;
+interface TokenPayload {
+  sub: string;
+  email: string;
+  name: string;
+  role: Role;
+  scope: 'app' | 'onboarding';
+  exp: number;
 }
 
-interface DemoFundingEntry {
-  id: string;
+interface LocalUser {
+  uid: string;
+  email: string;
+  fullName: string;
+  role: Role;
+  passwordHash: string;
+  emailVerified: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface LocalBankAccount {
+  uid: string;
+  ownerName: string;
+  ownerEmail: string;
+  accountStatus: AccountStatus;
+  accountNumberUsd: string;
+  accountNumberEur: string;
+  accountNumberGbp: string;
+  balanceUsd: number;
+  balanceEur: number;
+  balanceGbp: number;
+  riskNote: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface LocalTransaction {
+  txId: string;
+  ownerUid: string;
+  ownerName: string;
+  ownerEmail: string;
+  currency: CurrencyCode;
+  direction: TransactionDirection;
   amount: number;
-  currency: string;
-  method: string;
+  description: string;
   reference: string;
+  category: TransactionCategory;
+  status: TransactionStatus;
+  initiatedBy: 'user' | 'admin';
+  adminNote: string;
+  effectiveDate: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface LocalChatThread {
+  threadId: string;
+  visitorUid: string;
+  visitorName: string;
+  visitorEmail: string;
+  status: 'open' | 'resolved';
+  lastMessageText: string;
+  lastSenderRole: 'visitor' | 'admin';
+  unreadForAdmin: number;
+  unreadForVisitor: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface LocalChatMessage {
+  messageId: string;
+  threadId: string;
+  senderUid: string;
+  senderName: string;
+  senderRole: 'visitor' | 'admin';
+  text: string;
   createdAt: number;
 }
 
-interface DriveSyncState {
-  status: 'queued' | 'synced' | 'error';
-  folderName: string;
-  folderId: string | null;
-  subfolders: Record<string, string>;
-  lastSyncedAt: number | null;
-  lastError: string | null;
-  pendingSections: string[];
-  attempts: number;
+interface LocalDoc {
+  side: 'front' | 'back';
+  r2Key: string;
+  originalName: string;
+  mimeType: string;
+  sizeBytes: number;
+  uploadedAt: number;
 }
 
-interface AuditEntry {
-  id: string;
-  timestamp: number;
-  actor: string;
-  action: string;
-  appId: string | null;
-  detail: string;
-}
-
-interface StoredApplication {
+interface LocalApplication {
   appId: string;
   email: string;
   fullName: string;
@@ -108,42 +150,12 @@ interface StoredApplication {
   accountStatus: ApplicationStatus;
   approvalType: 'DEMO APPROVAL' | null;
   statusNote: string;
-  personalInfo: {
-    firstName: string;
-    middleName: string;
-    lastName: string;
-    dateOfBirth: string;
-    nationality: string;
-    countryOfResidence: string;
-    address: Record<string, string>;
-  } | null;
-  kyc: {
-    documentType: string;
-    documentNumber: string;
-    issueDate: string;
-    expiryDate: string;
-    issuingCountry: string;
-    frontDoc: UploadedDocMeta | null;
-    backDoc: UploadedDocMeta | null;
-    verificationStatus: 'VERIFICATION PENDING' | 'APPROVED' | 'REJECTED';
-  } | null;
-  accountConfig: {
-    accountType: string;
-    baseCurrency: string;
-    additionalCurrencies: string[];
-    statementPreference: string;
-    emailAlerts: boolean;
-    smsAlerts: boolean;
-    acceptedTerms: boolean;
-    acceptedTermsAt: number;
-  } | null;
-  security: {
-    passwordConfigured: boolean;
-    passwordHash: string | null;
-    pinConfigured: boolean;
-    pinHash: string | null;
-    updatedAt: number;
-  };
+  personalInfo: Record<string, unknown> | null;
+  kyc: Record<string, unknown> | null;
+  accountConfig: Record<string, unknown> | null;
+  passwordHash: string | null;
+  pinHash: string | null;
+  securityUpdatedAt: number;
   demoAccount: {
     demoAccountNumber: string;
     demoIban: string;
@@ -152,208 +164,233 @@ interface StoredApplication {
     demoCardExpiry: string;
     demoCardLabel: string;
     demoBalance: number;
-    demoLedger: DemoFundingEntry[];
+    demoLedger: Array<{
+      id: string;
+      amount: number;
+      currency: string;
+      method: string;
+      reference: string;
+      createdAt: number;
+    }>;
   } | null;
+  documents: Partial<Record<'front' | 'back', LocalDoc>>;
   createdAt: number;
   updatedAt: number;
   submittedAt: number | null;
   verificationDurationSeconds: number | null;
   verificationDeadline: number | null;
   approvedAt: number | null;
-  driveSync: DriveSyncState;
 }
 
-interface StoreData {
-  sequenceCounter: number;
-  settings: {
-    verificationDurationSeconds: number;
-    updatedAt: number;
-    updatedBy: string;
-  };
-  applications: Record<string, StoredApplication>;
+interface AuditEntry {
+  id: string;
+  timestamp: number;
+  actor: string;
+  action: string;
+  appId: string | null;
+  detail: string;
+}
+
+interface LocalDB {
+  users: Record<string, LocalUser>;
+  bankAccounts: Record<string, LocalBankAccount>;
+  transactions: Record<string, LocalTransaction>;
+  chatThreads: Record<string, LocalChatThread>;
+  chatMessages: Record<string, LocalChatMessage[]>;
+  onboardingApplications: Record<string, LocalApplication>;
+  settings: Record<string, string>;
   auditLogs: AuditEntry[];
 }
 
-const DEFAULT_STORE: StoreData = {
-  sequenceCounter: 0,
-  settings: {
-    verificationDurationSeconds: 21600, // 6 hours default
-    updatedAt: Date.now(),
-    updatedBy: 'system',
-  },
-  applications: {},
-  auditLogs: [],
+const STARTER_BALANCES = {
+  balanceUsd: 18450,
+  balanceEur: 7240.5,
+  balanceGbp: 5610.25,
 };
 
-function loadStore(): StoreData {
-  try {
-    if (!fs.existsSync(STORE_PATH)) {
-      return structuredClone(DEFAULT_STORE);
+function createEmptyDb(): LocalDB {
+  return {
+    users: {},
+    bankAccounts: {},
+    transactions: {},
+    chatThreads: {},
+    chatMessages: {},
+    onboardingApplications: {},
+    settings: { verification_duration_seconds: '21600' },
+    auditLogs: [],
+  };
+}
+
+function loadDb(): LocalDB {
+  if (fs.existsSync(DB_PATH)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(DB_PATH, 'utf8')) as Partial<LocalDB>;
+      return {
+        ...createEmptyDb(),
+        ...parsed,
+        settings: { verification_duration_seconds: '21600', ...(parsed.settings || {}) },
+      };
+    } catch {
+      return createEmptyDb();
     }
-    const raw = fs.readFileSync(STORE_PATH, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<StoreData>;
-    return {
-      sequenceCounter: typeof parsed.sequenceCounter === 'number' ? parsed.sequenceCounter : 0,
-      settings: {
-        verificationDurationSeconds:
-          typeof parsed.settings?.verificationDurationSeconds === 'number' &&
-          parsed.settings.verificationDurationSeconds >= 10
-            ? parsed.settings.verificationDurationSeconds
-            : 21600,
-        updatedAt: parsed.settings?.updatedAt ?? Date.now(),
-        updatedBy: parsed.settings?.updatedBy ?? 'system',
-      },
-      applications: parsed.applications ?? {},
-      auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
-    };
-  } catch (err) {
-    console.error('Failed to read onboarding store, starting fresh:', err);
-    return structuredClone(DEFAULT_STORE);
+  }
+  const fresh = createEmptyDb();
+  // Seed legacy onboarding apps metadata safely if present
+  if (fs.existsSync(LEGACY_ONBOARDING_PATH)) {
+    try {
+      const legacy = JSON.parse(fs.readFileSync(LEGACY_ONBOARDING_PATH, 'utf8')) as {
+        settings?: { verificationDurationSeconds?: number };
+        applications?: Record<string, Record<string, unknown>>;
+      };
+      if (legacy.settings?.verificationDurationSeconds) {
+        fresh.settings.verification_duration_seconds = String(legacy.settings.verificationDurationSeconds);
+      }
+    } catch {
+      // ignore unreadable legacy store
+    }
+  }
+  return fresh;
+}
+
+const store: LocalDB = loadDb();
+
+function persistDb() {
+  const tmp = `${DB_PATH}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8');
+  fs.renameSync(tmp, DB_PATH);
+}
+
+function hashSecret(value: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(value, salt, 32).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+function verifySecret(value: string, stored: string | null | undefined): boolean {
+  if (!stored) return false;
+  const parts = stored.split('$');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const derived = crypto.scryptSync(value, parts[1], 32);
+  const expected = Buffer.from(parts[2], 'hex');
+  if (derived.length !== expected.length) return false;
+  return crypto.timingSafeEqual(derived, expected);
+}
+
+function signToken(payload: Omit<TokenPayload, 'exp'>): string {
+  const full: TokenPayload = { ...payload, exp: Date.now() + TOKEN_TTL_MS };
+  const body = Buffer.from(JSON.stringify(full)).toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
+  return `${body}.${sig}`;
+}
+
+function verifyToken(token: string | null): TokenPayload | null {
+  if (!token) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [body, sig] = parts;
+  const expected = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as TokenPayload;
+    if (!parsed?.sub || !parsed?.exp || parsed.exp < Date.now()) return null;
+    return parsed;
+  } catch {
+    return null;
   }
 }
 
-const store: StoreData = loadStore();
-
-function saveStore(): void {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const tmpPath = `${STORE_PATH}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), 'utf8');
-  fs.renameSync(tmpPath, STORE_PATH);
+function getBearer(req: Request): string | null {
+  const h = req.header('Authorization') || '';
+  if (!h.toLowerCase().startsWith('bearer ')) return null;
+  return h.slice(7).trim() || null;
 }
 
-function addAudit(actor: string, action: string, appId: string | null, detail: string): void {
+function roundMoney(v: number): number {
+  return Math.round((v + Number.EPSILON) * 100) / 100;
+}
+
+function genId(prefix: string): string {
+  return `${prefix}_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
+}
+
+function genRef(): string {
+  const stamp = new Date().toISOString().slice(2, 10).replace(/-/g, '');
+  const rand = crypto.randomInt(100000, 999999);
+  return `CTF-${stamp}-${rand}`;
+}
+
+function deriveAccNo(seed: string, prefix: string): string {
+  let hash = 0;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
+  }
+  const body = String(hash % 100_000_000).padStart(8, '0');
+  return `${prefix}-${body.slice(0, 4)}-${body.slice(4, 8)}`;
+}
+
+function safeResolveR2(r2Key: string): string | null {
+  const resolved = path.resolve(R2_DIR, r2Key);
+  if (!resolved.startsWith(R2_DIR + path.sep)) return null;
+  return resolved;
+}
+
+function addAudit(actor: string, action: string, appId: string | null, detail: string) {
   store.auditLogs.unshift({
-    id: `aud_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+    id: genId('aud'),
     timestamp: Date.now(),
     actor,
     action,
     appId,
-    detail,
+    detail: detail.slice(0, 1000),
   });
-  if (store.auditLogs.length > 300) {
-    store.auditLogs.length = 300;
-  }
+  store.auditLogs = store.auditLogs.slice(0, 300);
 }
 
-// --- Password & PIN Hashing (salted scrypt, timing-safe verification) ---
-function hashSecret(secret: string): string {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(secret, salt, 64).toString('hex');
-  return `${salt}:${derived}`;
+function balanceKey(currency: CurrencyCode): 'balanceUsd' | 'balanceEur' | 'balanceGbp' {
+  if (currency === 'EUR') return 'balanceEur';
+  if (currency === 'GBP') return 'balanceGbp';
+  return 'balanceUsd';
 }
 
-function verifySecret(secret: string, storedHash: string | null): boolean {
-  if (!storedHash || !storedHash.includes(':')) return false;
-  const [salt, keyHex] = storedHash.split(':');
-  if (!salt || !keyHex) return false;
-  const derived = crypto.scryptSync(secret, salt, 64);
-  const storedBuf = Buffer.from(keyHex, 'hex');
-  if (derived.length !== storedBuf.length) return false;
-  return crypto.timingSafeEqual(derived, storedBuf);
+function signedDelta(direction: TransactionDirection, amount: number): number {
+  return direction === 'credit' ? amount : -amount;
 }
 
-// --- Signed Session Tokens (HMAC-SHA256) ---
-function signSessionToken(appId: string, email: string): string {
-  const payload = Buffer.from(
-    JSON.stringify({ appId, email, exp: Date.now() + TOKEN_TTL_MS }),
-    'utf8'
-  ).toString('base64url');
-  const sig = crypto
-    .createHmac('sha256', SESSION_SECRET)
-    .update(payload)
-    .digest('base64url');
-  return `${payload}.${sig}`;
-}
-
-function verifySessionToken(token: string): { appId: string; email: string } | null {
-  if (!token || !token.includes('.')) return null;
-  const [payload, sig] = token.split('.');
-  if (!payload || !sig) return null;
-  const expected = crypto
-    .createHmac('sha256', SESSION_SECRET)
-    .update(payload)
-    .digest('base64url');
-  const a = Buffer.from(sig, 'utf8');
-  const b = Buffer.from(expected, 'utf8');
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
-  try {
-    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
-      appId?: string;
-      email?: string;
-      exp?: number;
-    };
-    if (!parsed.appId || !parsed.email || !parsed.exp || Date.now() > parsed.exp) {
-      return null;
+function toPublicApplication(app: LocalApplication) {
+  if (app.status === 'VERIFICATION PENDING' && app.verificationDeadline && Date.now() >= app.verificationDeadline) {
+    app.status = 'APPROVED';
+    app.accountStatus = 'APPROVED';
+    app.approvalType = 'DEMO APPROVAL';
+    app.approvedAt = Date.now();
+    app.currentStage = 'completed';
+    if (!app.demoAccount) {
+      app.demoAccount = {
+        demoAccountNumber: deriveAccNo(app.appId, '8409'),
+        demoIban: `GB29CYTI${String(Math.abs(app.appId.length * 7919) % 10000000000).padStart(10, '0')}`,
+        demoRoutingRef: 'CYTIGB2LXXX',
+        demoCardLast4: String((Date.now() % 9000) + 1000),
+        demoCardExpiry: '12/30',
+        demoCardLabel: 'Cytitrustfund Global Debit',
+        demoBalance: 0,
+        demoLedger: [],
+      };
     }
-    return { appId: parsed.appId, email: parsed.email };
-  } catch {
-    return null;
+    persistDb();
   }
-}
 
-// --- Admin Verification via Firebase Auth ID Token Lookup ---
-async function verifyFirebaseAdminRequest(
-  req: Request
-): Promise<{ email: string; uid: string } | null> {
-  const authHeader = req.headers.authorization || '';
-  if (!authHeader.startsWith('Bearer ')) return null;
-  const idToken = authHeader.slice(7).trim();
-  if (!idToken) return null;
-
-  try {
-    const res = await fetch(
-      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseConfig.apiKey)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ idToken }),
-      }
-    );
-    if (!res.ok) return null;
-    const data = (await res.json()) as {
-      users?: Array<{
-        localId?: string;
-        email?: string;
-        emailVerified?: boolean;
-      }>;
-    };
-    const user = data.users?.[0];
-    if (!user?.email || !user.localId || user.emailVerified !== true) return null;
-    if (user.email.toLowerCase() === ADMIN_BOOTSTRAP_EMAIL) {
-      return { email: user.email.toLowerCase(), uid: user.localId };
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-function requireCustomer(req: Request, res: Response, next: NextFunction): void {
-  const authHeader = req.headers.authorization || '';
-  if (!authHeader.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Authentication required. Please sign in to continue.' });
-    return;
-  }
-  const token = authHeader.slice(7).trim();
-  const payload = verifySessionToken(token);
-  if (!payload || !store.applications[payload.appId]) {
-    res.status(401).json({ error: 'Session expired or invalid. Please log in again.' });
-    return;
-  }
-  (req as Request & { onboardingAppId: string }).onboardingAppId = payload.appId;
-  next();
-}
-
-function getReqAppId(req: Request): string {
-  return (req as Request & { onboardingAppId: string }).onboardingAppId;
-}
-
-function sanitizeApplication(app: StoredApplication) {
-  const now = Date.now();
   const remainingSeconds =
     app.status === 'VERIFICATION PENDING' && app.verificationDeadline
-      ? Math.max(0, Math.ceil((app.verificationDeadline - now) / 1000))
+      ? Math.max(0, Math.ceil((app.verificationDeadline - Date.now()) / 1000))
       : 0;
+
+  const frontDoc = app.documents.front
+    ? { ...app.documents.front, storageProvider: 'cloudflare-r2' }
+    : null;
+  const backDoc = app.documents.back
+    ? { ...app.documents.back, storageProvider: 'cloudflare-r2' }
+    : null;
 
   return {
     appId: app.appId,
@@ -370,40 +407,24 @@ function sanitizeApplication(app: StoredApplication) {
     statusNote: app.statusNote,
     personalInfo: app.personalInfo,
     kyc: app.kyc
-      ? {
-          documentType: app.kyc.documentType,
-          documentNumber: app.kyc.documentNumber,
-          issueDate: app.kyc.issueDate,
-          expiryDate: app.kyc.expiryDate,
-          issuingCountry: app.kyc.issuingCountry,
-          verificationStatus: app.kyc.verificationStatus,
-          frontDoc: app.kyc.frontDoc
-            ? {
-                side: app.kyc.frontDoc.side,
-                originalName: app.kyc.frontDoc.originalName,
-                mimeType: app.kyc.frontDoc.mimeType,
-                sizeBytes: app.kyc.frontDoc.sizeBytes,
-                uploadedAt: app.kyc.frontDoc.uploadedAt,
-                driveFileId: app.kyc.frontDoc.driveFileId,
-              }
-            : null,
-          backDoc: app.kyc.backDoc
-            ? {
-                side: app.kyc.backDoc.side,
-                originalName: app.kyc.backDoc.originalName,
-                mimeType: app.kyc.backDoc.mimeType,
-                sizeBytes: app.kyc.backDoc.sizeBytes,
-                uploadedAt: app.kyc.backDoc.uploadedAt,
-                driveFileId: app.kyc.backDoc.driveFileId,
-              }
-            : null,
-        }
-      : null,
+      ? { ...app.kyc, frontDoc, backDoc }
+      : frontDoc || backDoc
+        ? {
+            documentType: '',
+            documentNumber: '',
+            issueDate: '',
+            expiryDate: '',
+            issuingCountry: '',
+            verificationStatus: 'VERIFICATION PENDING',
+            frontDoc,
+            backDoc,
+          }
+        : null,
     accountConfig: app.accountConfig,
     security: {
-      passwordConfigured: app.security.passwordConfigured,
-      pinConfigured: app.security.pinConfigured,
-      updatedAt: app.security.updatedAt,
+      passwordConfigured: Boolean(app.passwordHash),
+      pinConfigured: Boolean(app.pinHash),
+      updatedAt: app.securityUpdatedAt,
     },
     demoAccount: app.demoAccount,
     createdAt: app.createdAt,
@@ -413,478 +434,721 @@ function sanitizeApplication(app: StoredApplication) {
     verificationDeadline: app.verificationDeadline,
     remainingSeconds,
     approvedAt: app.approvedAt,
-    driveSync: {
-      status: app.driveSync.status,
-      folderName: app.driveSync.folderName,
-      folderId: app.driveSync.folderId,
-      lastSyncedAt: app.driveSync.lastSyncedAt,
-      lastError: app.driveSync.lastError,
-      pendingSections: app.driveSync.pendingSections,
-      attempts: app.driveSync.attempts,
+    storage: {
+      database: 'cloudflare-d1',
+      files: 'cloudflare-r2',
+      documentCount: (frontDoc ? 1 : 0) + (backDoc ? 1 : 0),
     },
   };
 }
 
-function generateDemoAccount(appId: string) {
-  const digits = appId.replace(/\D/g, '').padStart(9, '0').slice(-9);
-  const hashNum = crypto.createHash('sha256').update(appId).digest();
-  const last4 = String(((hashNum[0] << 8) | hashNum[1]) % 10000).padStart(4, '0');
+function constantTimeStr(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+const FX_CURRENCIES = new Set(['USD', 'EUR', 'GBP', 'CHF', 'CAD', 'AUD', 'JPY']);
+const FX_CACHE_TTL_MS = 10 * 60 * 1000;
+const fxCache = new Map<string, { data: { base: string; rates: Record<string, number>; source: string; updatedAt: number }; expiresAt: number }>();
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+const TURNSTILE_SECRET_RE = /^(0x4[A-Za-z0-9_-]{18,}|[123]x0{20}[A-Za-z]{2})$/;
+
+function isValidTurnstileSecret(secret: string | undefined): secret is string {
+  const cleaned = secret?.trim() || '';
+  return TURNSTILE_SECRET_RE.test(cleaned);
+}
+
+function getIntegrationStatus() {
   return {
-    demoAccountNumber: `DEMO-20${digits.slice(-8)}`,
-    demoIban: `GB00DEMO2026${digits}`,
-    demoRoutingRef: 'CTF-DEMO-INTL',
-    demoCardLast4: last4,
-    demoCardExpiry: '12/29',
-    demoCardLabel: 'DEMO VIRTUAL CARD',
-    demoBalance: 0,
-    demoLedger: [] as DemoFundingEntry[],
-  };
-}
-
-const REQUIRED_COMPLETE_STAGES: OnboardingStage[] = [
-  'registration',
-  'personal_information',
-  'identity_verification',
-  'account_configuration',
-  'security_setup',
-];
-
-function isApplicationComplete(app: StoredApplication): boolean {
-  return REQUIRED_COMPLETE_STAGES.every((s) => app.completedStages.includes(s));
-}
-
-function queueDriveSection(app: StoredApplication, section: string): void {
-  if (!app.driveSync.pendingSections.includes(section)) {
-    app.driveSync.pendingSections.push(section);
-  }
-  app.driveSync.status = 'queued';
-}
-
-// --- Server-Side Scheduled Verification Auto-Approval Job ---
-function processDueVerifications(): number {
-  const now = Date.now();
-  let transitioned = 0;
-
-  for (const app of Object.values(store.applications)) {
-    if (
-      app.status === 'VERIFICATION PENDING' &&
-      isApplicationComplete(app) &&
-      app.verificationDeadline !== null &&
-      now >= app.verificationDeadline
-    ) {
-      app.status = 'APPROVED';
-      app.accountStatus = 'APPROVED';
-      app.approvalType = 'DEMO APPROVAL';
-      app.approvedAt = now;
-      app.updatedAt = now;
-      app.statusNote =
-        'Automatically transitioned to DEMO APPROVAL after the configured test verification window elapsed.';
-      if (app.kyc) {
-        app.kyc.verificationStatus = 'APPROVED';
-      }
-      if (!app.demoAccount) {
-        app.demoAccount = generateDemoAccount(app.appId);
-      }
-      if (app.currentStage === 'account_verification') {
-        app.currentStage = 'completed';
-      }
-      queueDriveSection(app, 'Application Status');
-      addAudit(
-        'scheduler',
-        'AUTO_DEMO_APPROVAL',
-        app.appId,
-        `Application transitioned from VERIFICATION PENDING to APPROVED (DEMO APPROVAL).`
-      );
-      transitioned += 1;
-    }
-  }
-
-  if (transitioned > 0) {
-    saveStore();
-  }
-  return transitioned;
-}
-
-setInterval(() => {
-  try {
-    processDueVerifications();
-  } catch (err) {
-    console.error('Verification scheduler error:', err);
-  }
-}, 5000);
-
-// --- File Upload Validation Helpers ---
-function validateMagicBytes(buffer: Buffer, ext: string): boolean {
-  if (buffer.length < 4) return false;
-  if (ext === '.jpg' || ext === '.jpeg') {
-    return buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
-  }
-  if (ext === '.png') {
-    return (
-      buffer[0] === 0x89 &&
-      buffer[1] === 0x50 &&
-      buffer[2] === 0x4e &&
-      buffer[3] === 0x47
-    );
-  }
-  if (ext === '.pdf') {
-    return (
-      buffer[0] === 0x25 &&
-      buffer[1] === 0x50 &&
-      buffer[2] === 0x44 &&
-      buffer[3] === 0x46
-    );
-  }
-  return false;
-}
-
-function getSafeUploadPath(appId: string, fileName: string): string {
-  const safeAppId = appId.replace(/[^a-zA-Z0-9_-]/g, '');
-  const safeFile = path.basename(fileName).replace(/[^a-zA-Z0-9._-]/g, '_');
-  const appDir = path.resolve(UPLOADS_ROOT, safeAppId);
-  if (!appDir.startsWith(UPLOADS_ROOT + path.sep)) {
-    throw new Error('Invalid upload directory.');
-  }
-  fs.mkdirSync(appDir, { recursive: true });
-  const target = path.resolve(appDir, safeFile);
-  if (!target.startsWith(appDir + path.sep)) {
-    throw new Error('Invalid upload filename.');
-  }
-  return target;
-}
-
-// --- Google Drive API v3 Helpers (uses client-supplied Bearer OAuth token only) ---
-function escapeDriveQuery(val: string): string {
-  return val.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-}
-
-async function driveFindOrCreateFolder(
-  accessToken: string,
-  name: string,
-  parentId: string | null
-): Promise<string> {
-  const parentClause = parentId ? ` and '${escapeDriveQuery(parentId)}' in parents` : '';
-  const q = `name = '${escapeDriveQuery(name)}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false${parentClause}`;
-  const searchRes = await fetch(
-    `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=5`,
-    { headers: { Authorization: `Bearer ${accessToken}` } }
-  );
-  if (!searchRes.ok) {
-    const errText = await searchRes.text();
-    throw new Error(`Drive search failed (${searchRes.status}): ${errText.slice(0, 180)}`);
-  }
-  const searchData = (await searchRes.json()) as { files?: Array<{ id: string }> };
-  if (searchData.files && searchData.files[0]?.id) {
-    return searchData.files[0].id;
-  }
-
-  const createRes = await fetch('https://www.googleapis.com/drive/v3/files?fields=id', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
+    email: {
+      provider: 'Resend (Free tier)',
+      configured: Boolean(process.env.RESEND_API_KEY?.trim()),
     },
-    body: JSON.stringify({
-      name,
-      mimeType: 'application/vnd.google-apps.folder',
-      ...(parentId ? { parents: [parentId] } : {}),
-    }),
-  });
-  if (!createRes.ok) {
-    const errText = await createRes.text();
-    throw new Error(`Drive folder create failed (${createRes.status}): ${errText.slice(0, 180)}`);
-  }
-  const created = (await createRes.json()) as { id: string };
-  return created.id;
+    turnstile: {
+      provider: 'Cloudflare Turnstile (Free)',
+      configured: isValidTurnstileSecret(process.env.TURNSTILE_SECRET_KEY),
+    },
+    fx: {
+      provider: 'ECB Frankfurter (Free, keyless)',
+      configured: true,
+    },
+  };
 }
 
-async function driveUploadMultipartFile(
-  accessToken: string,
-  parentId: string,
-  fileName: string,
-  mimeType: string,
-  content: Buffer
-): Promise<string> {
-  // Replace existing file with same name in this customer subfolder cleanly
-  const q = `name = '${escapeDriveQuery(fileName)}' and '${escapeDriveQuery(parentId)}' in parents and trashed = false`;
-  const searchRes = await fetch(
-    `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id)&pageSize=5`,
-    { headers: { Authorization: `Bearer ${accessToken}` } }
-  );
-  if (searchRes.ok) {
-    const searchData = (await searchRes.json()) as { files?: Array<{ id: string }> };
-    const existingId = searchData.files?.[0]?.id;
-    if (existingId) {
-      const updateRes = await fetch(
-        `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(existingId)}?uploadType=media&fields=id`,
-        {
-          method: 'PATCH',
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            'Content-Type': mimeType,
-          },
-          body: new Uint8Array(content),
-        }
-      );
-      if (updateRes.ok) {
-        const updated = (await updateRes.json()) as { id: string };
-        return updated.id;
-      }
-    }
+async function sendEmailAlert(params: { to: string; subject: string; text: string; heading?: string; idempotencyKey?: string }): Promise<boolean> {
+  const apiKey = process.env.RESEND_API_KEY?.trim();
+  const from = process.env.EMAIL_FROM?.trim() || 'Cytitrustfund Bank Plc <onboarding@resend.dev>';
+  if (!apiKey || !params.to) return false;
+  const heading = escapeHtml(params.heading || params.subject);
+  const bodyHtml = escapeHtml(params.text).replace(/\n/g, '<br/>');
+  const html = `<div style="font-family:Inter,Arial,sans-serif;max-width:560px;margin:0 auto;color:#102B50;border:1px solid #E2E7ED;border-radius:8px;overflow:hidden"><div style="background:#102B50;color:#fff;padding:16px 24px;font-weight:600">Cytitrustfund Bank Plc</div><div style="padding:24px;line-height:1.6"><h2 style="margin:0 0 12px;font-size:18px;color:#102B50">${heading}</h2><p style="margin:0;font-size:14px;color:#344054">${bodyHtml}</p></div></div>`;
+  const headers: Record<string, string> = { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' };
+  if (params.idempotencyKey) {
+    headers['Idempotency-Key'] = params.idempotencyKey.slice(0, 250);
   }
-
-  const boundary = `ctf_boundary_${crypto.randomBytes(8).toString('hex')}`;
-  const metadata = JSON.stringify({ name: fileName, parents: [parentId] });
-  const headerPart = Buffer.from(
-    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n--${boundary}\r\nContent-Type: ${mimeType}\r\n\r\n`,
-    'utf8'
-  );
-  const footerPart = Buffer.from(`\r\n--${boundary}--`, 'utf8');
-  const body = Buffer.concat([headerPart, content, footerPart]);
-
-  const res = await fetch(
-    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id',
-    {
+  try {
+    const res = await fetch('https://api.resend.com/emails', {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': `multipart/related; boundary=${boundary}`,
-      },
-      body: new Uint8Array(body),
-    }
-  );
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Drive upload failed (${res.status}): ${errText.slice(0, 180)}`);
+      headers,
+      body: JSON.stringify({ from, to: [params.to], subject: params.subject, text: params.text, html }),
+    });
+    return res.ok;
+  } catch {
+    return false;
   }
-  const uploaded = (await res.json()) as { id: string };
-  return uploaded.id;
 }
 
-async function syncApplicationToDrive(
-  app: StoredApplication,
-  accessToken: string,
-  masterFolderId: string
-): Promise<void> {
-  app.driveSync.attempts += 1;
-  const folderId = await driveFindOrCreateFolder(
-    accessToken,
-    app.driveSync.folderName,
-    masterFolderId
-  );
-  app.driveSync.folderId = folderId;
-
-  const subfolderNames = [
-    'Registration Details',
-    'Personal Information',
-    'Identity Documents',
-    'Account Configuration',
-    'Application Status',
-  ];
-
-  for (const name of subfolderNames) {
-    if (!app.driveSync.subfolders[name]) {
-      app.driveSync.subfolders[name] = await driveFindOrCreateFolder(
-        accessToken,
-        name,
-        folderId
-      );
-    }
+async function verifyTurnstile(token: unknown, remoteIp: string | undefined): Promise<boolean> {
+  if (!isValidTurnstileSecret(process.env.TURNSTILE_SECRET_KEY)) return true;
+  const secret = process.env.TURNSTILE_SECRET_KEY.trim();
+  const cleaned = typeof token === 'string' ? token.trim() : '';
+  if (!cleaned) return false;
+  try {
+    const form = new URLSearchParams({ secret, response: cleaned });
+    if (remoteIp) form.set('remoteip', remoteIp);
+    const res = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: form.toString(),
+    });
+    if (!res.ok) return false;
+    const data = (await res.json()) as { success?: boolean };
+    return Boolean(data.success);
+  } catch {
+    return false;
   }
-
-  // Strictly NO passwords, NO password hashes, NO transaction PINs, NO PIN hashes uploaded to Drive
-  const safeReg = {
-    applicationId: app.appId,
-    fullName: app.fullName,
-    email: app.email,
-    mobileCountryCode: app.mobileCountryCode,
-    mobileNumber: app.mobileNumber,
-    countryOfResidence: app.countryOfResidence,
-    registeredAt: new Date(app.createdAt).toISOString(),
-  };
-  await driveUploadMultipartFile(
-    accessToken,
-    app.driveSync.subfolders['Registration Details'],
-    `${app.appId}-registration.json`,
-    'application/json',
-    Buffer.from(JSON.stringify(safeReg, null, 2), 'utf8')
-  );
-
-  if (app.personalInfo) {
-    await driveUploadMultipartFile(
-      accessToken,
-      app.driveSync.subfolders['Personal Information'],
-      `${app.appId}-personal-info.json`,
-      'application/json',
-      Buffer.from(JSON.stringify(app.personalInfo, null, 2), 'utf8')
-    );
-  }
-
-  if (app.kyc) {
-    const kycMeta = {
-      documentType: app.kyc.documentType,
-      documentNumber: app.kyc.documentNumber,
-      issueDate: app.kyc.issueDate,
-      expiryDate: app.kyc.expiryDate,
-      issuingCountry: app.kyc.issuingCountry,
-      verificationStatus: app.kyc.verificationStatus,
-      frontFile: app.kyc.frontDoc?.originalName ?? null,
-      backFile: app.kyc.backDoc?.originalName ?? null,
-    };
-    await driveUploadMultipartFile(
-      accessToken,
-      app.driveSync.subfolders['Identity Documents'],
-      `${app.appId}-kyc-metadata.json`,
-      'application/json',
-      Buffer.from(JSON.stringify(kycMeta, null, 2), 'utf8')
-    );
-
-    for (const side of ['frontDoc', 'backDoc'] as const) {
-      const docMeta = app.kyc[side];
-      if (!docMeta) continue;
-      const diskPath = getSafeUploadPath(app.appId, docMeta.storedFileName);
-      if (fs.existsSync(diskPath)) {
-        const bytes = fs.readFileSync(diskPath);
-        docMeta.driveFileId = await driveUploadMultipartFile(
-          accessToken,
-          app.driveSync.subfolders['Identity Documents'],
-          `${docMeta.side}-${docMeta.originalName}`,
-          docMeta.mimeType,
-          bytes
-        );
-      }
-    }
-  }
-
-  if (app.accountConfig) {
-    await driveUploadMultipartFile(
-      accessToken,
-      app.driveSync.subfolders['Account Configuration'],
-      `${app.appId}-account-config.json`,
-      'application/json',
-      Buffer.from(JSON.stringify(app.accountConfig, null, 2), 'utf8')
-    );
-  }
-
-  const statusRecord = {
-    applicationId: app.appId,
-    status: app.status,
-    accountStatus: app.accountStatus,
-    approvalType: app.approvalType,
-    currentStage: app.currentStage,
-    completedStages: app.completedStages,
-    submittedAt: app.submittedAt ? new Date(app.submittedAt).toISOString() : null,
-    verificationDeadline: app.verificationDeadline
-      ? new Date(app.verificationDeadline).toISOString()
-      : null,
-    approvedAt: app.approvedAt ? new Date(app.approvedAt).toISOString() : null,
-    updatedAt: new Date(app.updatedAt).toISOString(),
-    note: app.statusNote,
-    securityNotice: 'Credentials and transaction PINs are never stored in Google Drive.',
-  };
-  await driveUploadMultipartFile(
-    accessToken,
-    app.driveSync.subfolders['Application Status'],
-    `${app.appId}-status.json`,
-    'application/json',
-    Buffer.from(JSON.stringify(statusRecord, null, 2), 'utf8')
-  );
-
-  app.driveSync.status = 'synced';
-  app.driveSync.lastSyncedAt = Date.now();
-  app.driveSync.lastError = null;
-  app.driveSync.pendingSections = [];
 }
 
-function isValidEmail(email: string): boolean {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email);
-}
-
-function getNextStageRoute(app: StoredApplication): string {
-  switch (app.currentStage) {
-    case 'personal_information':
-      return '/personal-information';
-    case 'identity_verification':
-      return '/identity-verification';
-    case 'account_configuration':
-      return '/account-configuration';
-    case 'security_setup':
-      return '/security-setup';
-    case 'account_verification':
-      return '/account-verification';
-    case 'completed':
-      return '/dashboard';
-    default:
-      return '/personal-information';
+async function fetchLiveFxRates(rawBase: string) {
+  const base = rawBase.trim().toUpperCase();
+  if (!FX_CURRENCIES.has(base)) {
+    throw new Error('Unsupported base currency. Use USD, EUR, GBP, CHF, CAD, AUD, or JPY.');
   }
+  const cached = fxCache.get(base);
+  if (cached && cached.expiresAt > Date.now()) return cached.data;
+
+  const targets = Array.from(FX_CURRENCIES).filter((c) => c !== base);
+  const res = await fetch(`https://api.frankfurter.app/latest?from=${encodeURIComponent(base)}&to=${targets.join(',')}`);
+  if (!res.ok) throw new Error('Live FX rate feed is temporarily unavailable.');
+  const payload = (await res.json()) as { rates?: Record<string, number> };
+  if (!payload.rates) throw new Error('Live FX rate feed returned invalid data.');
+
+  const rates: Record<string, number> = {};
+  for (const code of targets) {
+    const val = Number(payload.rates[code]);
+    if (Number.isFinite(val) && val > 0) rates[code] = val;
+  }
+
+  const result = { base, rates, source: 'ECB Frankfurter (free)', updatedAt: Date.now() };
+  fxCache.set(base, { data: result, expiresAt: Date.now() + FX_CACHE_TTL_MS });
+  return result;
 }
 
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '12mb' }));
 
-  app.get('/api/onboarding/health', (_req, res) => {
-    processDueVerifications();
+  app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
-      status: 'ok',
-      verificationDurationSeconds: store.settings.verificationDurationSeconds,
-      masterDriveFolderName: MASTER_DRIVE_FOLDER_NAME,
-      designatedDriveAccount: DESIGNATED_DRIVE_ACCOUNT,
-      totalApplications: Object.keys(store.applications).length,
+      ok: true,
+      database: 'cloudflare-d1',
+      storage: 'cloudflare-r2',
+      mode: 'local-mirror',
+      integrations: getIntegrationStatus(),
     });
   });
 
-  // --- Stage 1: Account Registration ---
-  app.post('/api/onboarding/register', (req, res) => {
-    processDueVerifications();
-    const body = req.body as {
-      fullName?: string;
-      email?: string;
-      mobileCountryCode?: string;
-      mobileNumber?: string;
-      countryOfResidence?: string;
-    };
+  app.get('/api/fx/rates', async (req: Request, res: Response) => {
+    const base = String(req.query.base || 'USD');
+    try {
+      const data = await fetchLiveFxRates(base);
+      return res.json(data);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to fetch live FX rates.';
+      return res.status(msg.startsWith('Unsupported base currency') ? 400 : 503).json({ error: msg });
+    }
+  });
 
-    const fullName = String(body.fullName || '').trim();
-    const email = String(body.email || '').trim().toLowerCase();
-    const mobileCountryCode = String(body.mobileCountryCode || '').trim();
-    const mobileNumber = String(body.mobileNumber || '').replace(/[^\d]/g, '');
-    const countryOfResidence = String(body.countryOfResidence || '').trim();
+  app.get('/api/admin/integrations/status', (req: Request, res: Response) => {
+    const admin = verifyToken(getBearer(req));
+    if (!admin || admin.role !== 'admin') return res.status(403).json({ error: 'Administrator access required.' });
+    return res.json({ integrations: getIntegrationStatus() });
+  });
 
-    if (fullName.length < 2 || fullName.length > 120) {
-      res.status(400).json({ error: 'Please enter your full legal name (2–120 characters).' });
-      return;
+  // ── AUTH ───────────────────────────────────────────────────────────────────
+  app.get('/api/auth/status', (_req: Request, res: Response) => {
+    const envPass = process.env.ADMIN_PASSWORD?.trim();
+    const storedHash = store.settings.admin_password_hash;
+    const storedEmail = store.settings.admin_email || process.env.ADMIN_EMAIL?.trim() || DEFAULT_ADMIN_EMAIL;
+    res.json({
+      adminConfigured: Boolean(envPass || storedHash),
+      adminEmailHint: envPass ? (process.env.ADMIN_EMAIL?.trim() || DEFAULT_ADMIN_EMAIL) : storedEmail,
+      storageProvider: 'cloudflare-r2',
+      databaseProvider: 'cloudflare-d1',
+    });
+  });
+
+  app.post('/api/auth/register', async (req: Request, res: Response) => {
+    if (!(await verifyTurnstile(req.body?.turnstileToken, req.ip))) {
+      return res.status(403).json({ error: 'Security verification failed. Please retry the check.' });
     }
-    if (!isValidEmail(email)) {
-      res.status(400).json({ error: 'Please enter a valid email address.' });
-      return;
-    }
-    if (!mobileCountryCode.startsWith('+') || mobileNumber.length < 6 || mobileNumber.length > 15) {
-      res.status(400).json({ error: 'Please enter a valid international mobile number.' });
-      return;
-    }
-    if (!countryOfResidence) {
-      res.status(400).json({ error: 'Please select your country of residence.' });
-      return;
+    const fullName = String(req.body?.fullName || '').trim().slice(0, 120);
+    const email = String(req.body?.email || '').trim().toLowerCase().slice(0, 254);
+    const password = String(req.body?.password || '');
+    if (fullName.length < 2) return res.status(400).json({ error: 'Enter your full name.' });
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return res.status(400).json({ error: 'Enter a valid email address.' });
+    if (password.length < 8) return res.status(400).json({ error: 'Password must be at least 8 characters.' });
+    if (Object.values(store.users).some((u) => u.email === email)) {
+      return res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
     }
 
-    const duplicate = Object.values(store.applications).find((a) => a.email === email);
-    if (duplicate) {
-      res.status(409).json({
-        error:
-          'An account application already exists for this email address. Please sign in to resume or track your application.',
-      });
-      return;
-    }
-
-    store.sequenceCounter += 1;
-    const year = new Date().getFullYear();
-    const seq = String(store.sequenceCounter).padStart(5, '0');
-    const appId = `CTB-${year}-${seq}`;
     const now = Date.now();
-    const folderName = `${fullName.toUpperCase().replace(/[^A-Z0-9 ]/g, '').trim() || 'CUSTOMER'} - ${appId}`;
+    const uid = genId('usr');
+    store.users[uid] = {
+      uid,
+      email,
+      fullName,
+      role: 'customer',
+      passwordHash: hashSecret(password),
+      emailVerified: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+    store.bankAccounts[uid] = {
+      uid,
+      ownerName: fullName,
+      ownerEmail: email,
+      accountStatus: 'active',
+      accountNumberUsd: deriveAccNo(uid, '8401'),
+      accountNumberEur: deriveAccNo(`${uid}:eur`, '9782'),
+      accountNumberGbp: deriveAccNo(`${uid}:gbp`, '8263'),
+      balanceUsd: STARTER_BALANCES.balanceUsd,
+      balanceEur: STARTER_BALANCES.balanceEur,
+      balanceGbp: STARTER_BALANCES.balanceGbp,
+      riskNote: '',
+      createdAt: now,
+      updatedAt: now,
+    };
+    persistDb();
+    const token = signToken({ sub: uid, email, name: fullName, role: 'customer', scope: 'app' });
+    void sendEmailAlert({
+      to: email,
+      subject: 'Welcome to Cytitrustfund Bank Plc',
+      heading: 'Your Account Is Ready',
+      text: `Hello ${fullName},\n\nWelcome to Cytitrustfund Bank Plc. Your multi-currency USD, EUR, and GBP account portal is now active.`,
+      idempotencyKey: `welcome-${uid}`,
+    });
+    return res.status(201).json({ token, user: { uid, email, fullName, role: 'customer', emailVerified: true } });
+  });
 
-    const record: StoredApplication = {
+  app.post('/api/auth/login', async (req: Request, res: Response) => {
+    if (!(await verifyTurnstile(req.body?.turnstileToken, req.ip))) {
+      return res.status(403).json({ error: 'Security verification failed. Please retry the check.' });
+    }
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    const user = Object.values(store.users).find((u) => u.email === email);
+    if (!user || !verifySecret(password, user.passwordHash)) {
+      return res.status(401).json({ error: 'Invalid email or password.' });
+    }
+    const token = signToken({ sub: user.uid, email: user.email, name: user.fullName, role: user.role, scope: 'app' });
+    return res.json({
+      token,
+      user: { uid: user.uid, email: user.email, fullName: user.fullName, role: user.role, emailVerified: true },
+    });
+  });
+
+  app.post('/api/auth/admin/setup', (req: Request, res: Response) => {
+    if (process.env.ADMIN_PASSWORD?.trim() || store.settings.admin_password_hash) {
+      return res.status(403).json({ error: 'Administrator access has already been configured.' });
+    }
+    const email = String(req.body?.email || process.env.ADMIN_EMAIL || DEFAULT_ADMIN_EMAIL).trim().toLowerCase();
+    const fullName = String(req.body?.fullName || 'Bank Administrator').trim().slice(0, 120);
+    const password = String(req.body?.password || '');
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return res.status(400).json({ error: 'Enter a valid admin email.' });
+    if (password.length < 8) return res.status(400).json({ error: 'Admin password must be at least 8 characters.' });
+
+    store.settings.admin_password_hash = hashSecret(password);
+    store.settings.admin_email = email;
+    store.settings.admin_name = fullName;
+    addAudit(email, 'ADMIN_INITIAL_CLAIM', null, 'Initial administrator credentials claimed.');
+    persistDb();
+
+    const uid = `admin_${crypto.createHash('sha256').update(email).digest('hex').slice(0, 12)}`;
+    const token = signToken({ sub: uid, email, name: fullName, role: 'admin', scope: 'app' });
+    return res.status(201).json({ token, user: { uid, email, fullName, role: 'admin', emailVerified: true } });
+  });
+
+  app.post('/api/auth/admin/login', (req: Request, res: Response) => {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    const envPass = process.env.ADMIN_PASSWORD?.trim();
+    const envEmail = (process.env.ADMIN_EMAIL?.trim() || DEFAULT_ADMIN_EMAIL).toLowerCase();
+
+    let ok = false;
+    let resolvedEmail = envEmail;
+    const resolvedName = store.settings.admin_name || 'Bank Administrator';
+
+    if (envPass) {
+      ok = constantTimeStr(password, envPass);
+      resolvedEmail = envEmail;
+    } else {
+      const storedHash = store.settings.admin_password_hash;
+      const storedEmail = (store.settings.admin_email || envEmail).toLowerCase();
+      if (!storedHash) {
+        return res.status(409).json({ error: 'Admin password has not been set up yet. Complete first-run setup.' });
+      }
+      if (email && email !== storedEmail) {
+        return res.status(401).json({ error: 'Invalid administrator credentials.' });
+      }
+      ok = verifySecret(password, storedHash);
+      resolvedEmail = storedEmail;
+    }
+
+    if (!ok) return res.status(401).json({ error: 'Invalid administrator credentials.' });
+    const uid = `admin_${crypto.createHash('sha256').update(resolvedEmail).digest('hex').slice(0, 12)}`;
+    const token = signToken({ sub: uid, email: resolvedEmail, name: resolvedName, role: 'admin', scope: 'app' });
+    return res.json({ token, user: { uid, email: resolvedEmail, fullName: resolvedName, role: 'admin', emailVerified: true } });
+  });
+
+  app.get('/api/auth/me', (req: Request, res: Response) => {
+    const payload = verifyToken(getBearer(req));
+    if (!payload || payload.scope !== 'app') return res.status(401).json({ error: 'Authentication required.' });
+    return res.json({
+      user: { uid: payload.sub, email: payload.email, fullName: payload.name, role: payload.role, emailVerified: true },
+    });
+  });
+
+  app.post('/api/auth/logout', (_req: Request, res: Response) => {
+    res.json({ ok: true });
+  });
+
+  // ── BANKING ────────────────────────────────────────────────────────────────
+  app.get('/api/banking/my-account', (req: Request, res: Response) => {
+    const session = verifyToken(getBearer(req));
+    if (!session || session.scope !== 'app') return res.status(401).json({ error: 'Authentication required.' });
+    return res.json({ account: store.bankAccounts[session.sub] || null });
+  });
+
+  app.post('/api/banking/my-account/ensure', (req: Request, res: Response) => {
+    const session = verifyToken(getBearer(req));
+    if (!session || session.scope !== 'app') return res.status(401).json({ error: 'Authentication required.' });
+    if (!store.bankAccounts[session.sub]) {
+      const now = Date.now();
+      store.bankAccounts[session.sub] = {
+        uid: session.sub,
+        ownerName: session.name,
+        ownerEmail: session.email,
+        accountStatus: 'active',
+        accountNumberUsd: deriveAccNo(session.sub, '8401'),
+        accountNumberEur: deriveAccNo(`${session.sub}:eur`, '9782'),
+        accountNumberGbp: deriveAccNo(`${session.sub}:gbp`, '8263'),
+        balanceUsd: STARTER_BALANCES.balanceUsd,
+        balanceEur: STARTER_BALANCES.balanceEur,
+        balanceGbp: STARTER_BALANCES.balanceGbp,
+        riskNote: '',
+        createdAt: now,
+        updatedAt: now,
+      };
+      persistDb();
+    }
+    return res.json({ account: store.bankAccounts[session.sub] });
+  });
+
+  app.get('/api/banking/my-transactions', (req: Request, res: Response) => {
+    const session = verifyToken(getBearer(req));
+    if (!session || session.scope !== 'app') return res.status(401).json({ error: 'Authentication required.' });
+    const rows = Object.values(store.transactions)
+      .filter((t) => t.ownerUid === session.sub)
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, 100);
+    return res.json({ transactions: rows });
+  });
+
+  app.post('/api/banking/transactions/request', (req: Request, res: Response) => {
+    const session = verifyToken(getBearer(req));
+    if (!session || session.scope !== 'app') return res.status(401).json({ error: 'Authentication required.' });
+    const currency = String(req.body?.currency) as CurrencyCode;
+    const direction = String(req.body?.direction) as TransactionDirection;
+    const category = String(req.body?.category) as TransactionCategory;
+    const amount = roundMoney(Number(req.body?.amount));
+    const description = String(req.body?.description || '').trim().slice(0, 240);
+    const reference = String(req.body?.reference || genRef()).trim().slice(0, 120);
+    const effectiveDate = String(req.body?.effectiveDate || new Date().toISOString().slice(0, 10)).slice(0, 40);
+
+    if (!['USD', 'EUR', 'GBP'].includes(currency) || !['credit', 'debit'].includes(direction)) {
+      return res.status(400).json({ error: 'Invalid transaction parameters.' });
+    }
+    if (!Number.isFinite(amount) || amount <= 0 || amount > MAX_TX_AMOUNT || !description) {
+      return res.status(400).json({ error: 'Valid amount and description are required.' });
+    }
+    const txId = genId('tx');
+    const now = Date.now();
+    store.transactions[txId] = {
+      txId,
+      ownerUid: session.sub,
+      ownerName: session.name,
+      ownerEmail: session.email,
+      currency,
+      direction,
+      amount,
+      description,
+      reference,
+      category,
+      status: 'pending',
+      initiatedBy: 'user',
+      adminNote: '',
+      effectiveDate,
+      createdAt: now,
+      updatedAt: now,
+    };
+    persistDb();
+    return res.status(201).json({ txId });
+  });
+
+  app.get('/api/banking/admin/accounts', (req: Request, res: Response) => {
+    const session = verifyToken(getBearer(req));
+    if (!session || session.role !== 'admin') return res.status(403).json({ error: 'Administrator access required.' });
+    const accounts = Object.values(store.bankAccounts).sort((a, b) => b.updatedAt - a.updatedAt);
+    return res.json({ accounts });
+  });
+
+  app.get('/api/banking/admin/transactions', (req: Request, res: Response) => {
+    const session = verifyToken(getBearer(req));
+    if (!session || session.role !== 'admin') return res.status(403).json({ error: 'Administrator access required.' });
+    const transactions = Object.values(store.transactions).sort((a, b) => b.createdAt - a.createdAt);
+    return res.json({ transactions });
+  });
+
+  app.post('/api/banking/admin/transactions/:txId/approve', async (req: Request, res: Response) => {
+    const session = verifyToken(getBearer(req));
+    if (!session || session.role !== 'admin') return res.status(403).json({ error: 'Administrator access required.' });
+    const tx = store.transactions[String(req.params.txId)];
+    if (!tx) return res.status(404).json({ error: 'Transaction not found.' });
+    if (tx.status !== 'pending') return res.status(400).json({ error: 'Only pending transactions can be approved.' });
+    const acc = store.bankAccounts[tx.ownerUid];
+    if (!acc) return res.status(404).json({ error: 'Client bank account not found.' });
+    const k = balanceKey(tx.currency);
+    const next = roundMoney(acc[k] + signedDelta(tx.direction, tx.amount));
+    if (next < 0) return res.status(400).json({ error: `Insufficient ${tx.currency} balance to approve this debit.` });
+    if (next > MAX_BALANCE) return res.status(400).json({ error: 'Resulting balance exceeds account limit.' });
+    acc[k] = next;
+    acc.updatedAt = Date.now();
+    tx.status = 'approved';
+    tx.adminNote = String(req.body?.adminNote || '').trim().slice(0, 500);
+    tx.updatedAt = Date.now();
+    persistDb();
+    if (acc.ownerEmail) {
+      await sendEmailAlert({
+        to: acc.ownerEmail,
+        subject: `Transaction Approved — ${tx.currency} ${tx.amount.toFixed(2)}`,
+        heading: 'Transaction Approved',
+        text: `Hello ${acc.ownerName || 'Client'},\n\nYour ${tx.direction} transaction (${tx.reference || tx.txId}) for ${tx.currency} ${tx.amount.toFixed(2)} has been approved. Updated ${tx.currency} balance: ${next.toFixed(2)}.`,
+        idempotencyKey: `tx-${tx.txId}-approved`,
+      });
+    }
+    return res.json({ ok: true });
+  });
+
+  app.post('/api/banking/admin/transactions/:txId/decline', async (req: Request, res: Response) => {
+    const session = verifyToken(getBearer(req));
+    if (!session || session.role !== 'admin') return res.status(403).json({ error: 'Administrator access required.' });
+    const tx = store.transactions[String(req.params.txId)];
+    if (!tx) return res.status(404).json({ error: 'Transaction not found.' });
+    if (tx.status !== 'pending') return res.status(400).json({ error: 'Only pending transactions can be declined.' });
+    tx.status = 'declined';
+    tx.adminNote = String(req.body?.adminNote || '').trim().slice(0, 500);
+    tx.updatedAt = Date.now();
+    persistDb();
+    const acc = store.bankAccounts[tx.ownerUid];
+    if (acc?.ownerEmail) {
+      await sendEmailAlert({
+        to: acc.ownerEmail,
+        subject: `Transaction Declined — ${tx.currency} ${tx.amount.toFixed(2)}`,
+        heading: 'Transaction Declined',
+        text: `Hello ${acc.ownerName || 'Client'},\n\nYour transaction (${tx.reference || tx.txId}) for ${tx.currency} ${tx.amount.toFixed(2)} was declined.${tx.adminNote ? `\n\nReason: ${tx.adminNote}` : ''}`,
+        idempotencyKey: `tx-${tx.txId}-declined`,
+      });
+    }
+    return res.json({ ok: true });
+  });
+
+  app.post('/api/banking/admin/transactions', (req: Request, res: Response) => {
+    const session = verifyToken(getBearer(req));
+    if (!session || session.role !== 'admin') return res.status(403).json({ error: 'Administrator access required.' });
+    const acc = store.bankAccounts[String(req.body?.ownerUid || '')];
+    if (!acc) return res.status(404).json({ error: 'Client bank account not found.' });
+    const currency = String(req.body?.currency) as CurrencyCode;
+    const direction = String(req.body?.direction) as TransactionDirection;
+    const category = String(req.body?.category) as TransactionCategory;
+    const status: 'approved' | 'pending' = req.body?.status === 'pending' ? 'pending' : 'approved';
+    const amount = roundMoney(Number(req.body?.amount));
+    const description = String(req.body?.description || '').trim().slice(0, 240);
+    if (!['USD', 'EUR', 'GBP'].includes(currency) || !Number.isFinite(amount) || amount <= 0 || !description) {
+      return res.status(400).json({ error: 'Valid currency, amount, and description are required.' });
+    }
+    if (status === 'approved') {
+      const k = balanceKey(currency);
+      const next = roundMoney(acc[k] + signedDelta(direction, amount));
+      if (next < 0) return res.status(400).json({ error: `Insufficient ${currency} balance for this debit.` });
+      acc[k] = next;
+      acc.updatedAt = Date.now();
+    }
+    const txId = genId('tx');
+    const now = Date.now();
+    store.transactions[txId] = {
+      txId,
+      ownerUid: acc.uid,
+      ownerName: acc.ownerName,
+      ownerEmail: acc.ownerEmail,
+      currency,
+      direction,
+      amount,
+      description,
+      reference: String(req.body?.reference || genRef()).trim().slice(0, 120),
+      category,
+      status,
+      initiatedBy: 'admin',
+      adminNote: String(req.body?.adminNote || '').trim().slice(0, 500),
+      effectiveDate: String(req.body?.effectiveDate || new Date().toISOString().slice(0, 10)).slice(0, 40),
+      createdAt: now,
+      updatedAt: now,
+    };
+    persistDb();
+    return res.status(201).json({ txId });
+  });
+
+  app.put('/api/banking/admin/transactions/:txId', (req: Request, res: Response) => {
+    const session = verifyToken(getBearer(req));
+    if (!session || session.role !== 'admin') return res.status(403).json({ error: 'Administrator access required.' });
+    const prev = store.transactions[String(req.params.txId)];
+    if (!prev) return res.status(404).json({ error: 'Transaction not found.' });
+    const acc = store.bankAccounts[prev.ownerUid];
+    if (!acc) return res.status(404).json({ error: 'Client bank account not found.' });
+
+    const currency = String(req.body?.currency) as CurrencyCode;
+    const direction = String(req.body?.direction) as TransactionDirection;
+    const amount = roundMoney(Number(req.body?.amount));
+    const status = String(req.body?.status) as TransactionStatus;
+    const balances: Record<CurrencyCode, number> = {
+      USD: acc.balanceUsd,
+      EUR: acc.balanceEur,
+      GBP: acc.balanceGbp,
+    };
+    if (prev.status === 'approved') {
+      balances[prev.currency] = roundMoney(balances[prev.currency] - signedDelta(prev.direction, prev.amount));
+    }
+    if (status === 'approved') {
+      balances[currency] = roundMoney(balances[currency] + signedDelta(direction, amount));
+    }
+    for (const c of ['USD', 'EUR', 'GBP'] as CurrencyCode[]) {
+      if (balances[c] < 0) return res.status(400).json({ error: `This update would make the ${c} balance negative.` });
+    }
+    acc.balanceUsd = balances.USD;
+    acc.balanceEur = balances.EUR;
+    acc.balanceGbp = balances.GBP;
+    acc.updatedAt = Date.now();
+    prev.currency = currency;
+    prev.direction = direction;
+    prev.amount = amount;
+    prev.description = String(req.body?.description || '').trim().slice(0, 240);
+    prev.reference = String(req.body?.reference || '').trim().slice(0, 120);
+    prev.category = String(req.body?.category) as TransactionCategory;
+    prev.status = status;
+    prev.adminNote = String(req.body?.adminNote || '').trim().slice(0, 500);
+    prev.effectiveDate = String(req.body?.effectiveDate || '').trim().slice(0, 40) || prev.effectiveDate;
+    prev.updatedAt = Date.now();
+    persistDb();
+    return res.json({ ok: true });
+  });
+
+  app.delete('/api/banking/admin/transactions/:txId', (req: Request, res: Response) => {
+    const session = verifyToken(getBearer(req));
+    if (!session || session.role !== 'admin') return res.status(403).json({ error: 'Administrator access required.' });
+    const txId = String(req.params.txId);
+    const prev = store.transactions[txId];
+    if (!prev) return res.status(404).json({ error: 'Transaction not found.' });
+    if (prev.status === 'approved') {
+      const acc = store.bankAccounts[prev.ownerUid];
+      if (acc) {
+        const k = balanceKey(prev.currency);
+        const next = roundMoney(acc[k] - signedDelta(prev.direction, prev.amount));
+        if (next < 0) return res.status(400).json({ error: `Cannot delete this approved credit because it would make the ${prev.currency} balance negative.` });
+        acc[k] = next;
+        acc.updatedAt = Date.now();
+      }
+    }
+    delete store.transactions[txId];
+    persistDb();
+    return res.json({ ok: true });
+  });
+
+  app.patch('/api/banking/admin/accounts/:uid/monitoring', (req: Request, res: Response) => {
+    const session = verifyToken(getBearer(req));
+    if (!session || session.role !== 'admin') return res.status(403).json({ error: 'Administrator access required.' });
+    const acc = store.bankAccounts[String(req.params.uid)];
+    if (!acc) return res.status(404).json({ error: 'Account not found.' });
+    acc.accountStatus = String(req.body?.accountStatus) as AccountStatus;
+    acc.riskNote = String(req.body?.riskNote || '').trim().slice(0, 500);
+    acc.updatedAt = Date.now();
+    persistDb();
+    return res.json({ ok: true });
+  });
+
+  // ── CHAT ───────────────────────────────────────────────────────────────────
+  app.get('/api/chat/threads', (req: Request, res: Response) => {
+    const session = verifyToken(getBearer(req));
+    if (!session || session.scope !== 'app') return res.status(401).json({ error: 'Authentication required.' });
+    const threads = Object.values(store.chatThreads)
+      .filter((t) => session.role === 'admin' || t.visitorUid === session.sub)
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    return res.json({ threads });
+  });
+
+  app.post('/api/chat/threads/message', (req: Request, res: Response) => {
+    const session = verifyToken(getBearer(req));
+    if (!session || session.scope !== 'app') return res.status(401).json({ error: 'Authentication required.' });
+    const text = String(req.body?.text || '').trim().slice(0, 2000);
+    if (!text) return res.status(400).json({ error: 'Message cannot be empty.' });
+    const now = Date.now();
+    const existingId = req.body?.existingOpenThreadId ? String(req.body.existingOpenThreadId) : null;
+    if (!existingId) {
+      const threadId = genId('thr');
+      store.chatThreads[threadId] = {
+        threadId,
+        visitorUid: session.sub,
+        visitorName: session.name,
+        visitorEmail: session.email,
+        status: 'open',
+        lastMessageText: text,
+        lastSenderRole: 'visitor',
+        unreadForAdmin: 1,
+        unreadForVisitor: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+      store.chatMessages[threadId] = [
+        { messageId: genId('msg'), threadId, senderUid: session.sub, senderName: session.name, senderRole: 'visitor', text, createdAt: now },
+      ];
+      persistDb();
+      return res.status(201).json({ threadId });
+    }
+    const thread = store.chatThreads[existingId];
+    if (!thread || thread.visitorUid !== session.sub) return res.status(404).json({ error: 'Thread not found.' });
+    thread.lastMessageText = text;
+    thread.lastSenderRole = 'visitor';
+    thread.unreadForAdmin += 1;
+    thread.unreadForVisitor = 0;
+    thread.updatedAt = now;
+    store.chatMessages[existingId] = [
+      ...(store.chatMessages[existingId] || []),
+      { messageId: genId('msg'), threadId: existingId, senderUid: session.sub, senderName: session.name, senderRole: 'visitor', text, createdAt: now },
+    ];
+    persistDb();
+    return res.json({ threadId: existingId });
+  });
+
+  app.get('/api/chat/threads/:threadId/messages', (req: Request, res: Response) => {
+    const session = verifyToken(getBearer(req));
+    if (!session || session.scope !== 'app') return res.status(401).json({ error: 'Authentication required.' });
+    const thread = store.chatThreads[String(req.params.threadId)];
+    if (!thread) return res.status(404).json({ error: 'Thread not found.' });
+    if (session.role !== 'admin' && thread.visitorUid !== session.sub) return res.status(403).json({ error: 'Access denied.' });
+    return res.json({ messages: store.chatMessages[thread.threadId] || [] });
+  });
+
+  app.post('/api/chat/threads/:threadId/read', (req: Request, res: Response) => {
+    const session = verifyToken(getBearer(req));
+    if (!session || session.scope !== 'app') return res.status(401).json({ error: 'Authentication required.' });
+    const thread = store.chatThreads[String(req.params.threadId)];
+    if (thread && thread.visitorUid === session.sub) {
+      thread.unreadForVisitor = 0;
+      thread.updatedAt = Date.now();
+      persistDb();
+    }
+    return res.json({ ok: true });
+  });
+
+  app.post('/api/chat/admin/threads/:threadId/reply', (req: Request, res: Response) => {
+    const session = verifyToken(getBearer(req));
+    if (!session || session.role !== 'admin') return res.status(403).json({ error: 'Administrator access required.' });
+    const thread = store.chatThreads[String(req.params.threadId)];
+    if (!thread) return res.status(404).json({ error: 'Thread not found.' });
+    const text = String(req.body?.text || '').trim().slice(0, 2000);
+    if (!text) return res.status(400).json({ error: 'Reply cannot be empty.' });
+    const now = Date.now();
+    thread.status = 'open';
+    thread.lastMessageText = text;
+    thread.lastSenderRole = 'admin';
+    thread.unreadForAdmin = 0;
+    thread.unreadForVisitor += 1;
+    thread.updatedAt = now;
+    store.chatMessages[thread.threadId] = [
+      ...(store.chatMessages[thread.threadId] || []),
+      { messageId: genId('msg'), threadId: thread.threadId, senderUid: session.sub, senderName: session.name, senderRole: 'admin', text, createdAt: now },
+    ];
+    persistDb();
+    return res.json({ ok: true });
+  });
+
+  app.post('/api/chat/admin/threads/:threadId/read', (req: Request, res: Response) => {
+    const session = verifyToken(getBearer(req));
+    if (!session || session.role !== 'admin') return res.status(403).json({ error: 'Administrator access required.' });
+    const thread = store.chatThreads[String(req.params.threadId)];
+    if (thread) {
+      thread.unreadForAdmin = 0;
+      thread.updatedAt = Date.now();
+      persistDb();
+    }
+    return res.json({ ok: true });
+  });
+
+  app.patch('/api/chat/admin/threads/:threadId/status', (req: Request, res: Response) => {
+    const session = verifyToken(getBearer(req));
+    if (!session || session.role !== 'admin') return res.status(403).json({ error: 'Administrator access required.' });
+    const thread = store.chatThreads[String(req.params.threadId)];
+    if (thread) {
+      thread.status = req.body?.status === 'resolved' ? 'resolved' : 'open';
+      thread.unreadForAdmin = 0;
+      thread.updatedAt = Date.now();
+      persistDb();
+    }
+    return res.json({ ok: true });
+  });
+
+  // ── ONBOARDING + R2 MIRROR ─────────────────────────────────────────────────
+  app.post('/api/onboarding/register', async (req: Request, res: Response) => {
+    if (!(await verifyTurnstile(req.body?.turnstileToken, req.ip))) {
+      return res.status(403).json({ error: 'Security verification failed. Please retry the check.' });
+    }
+    const fullName = String(req.body?.fullName || '').trim().slice(0, 120);
+    const email = String(req.body?.email || '').trim().toLowerCase().slice(0, 254);
+    const mobileCountryCode = String(req.body?.mobileCountryCode || '+1').trim().slice(0, 10);
+    const mobileNumber = String(req.body?.mobileNumber || '').replace(/[^\d]/g, '').slice(0, 20);
+    const countryOfResidence = String(req.body?.countryOfResidence || '').trim().slice(0, 100);
+    if (fullName.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email) || mobileNumber.length < 6 || !countryOfResidence) {
+      return res.status(400).json({ error: 'Please complete all required registration fields.' });
+    }
+    if (Object.values(store.onboardingApplications).some((a) => a.email === email)) {
+      return res.status(409).json({
+        error: 'An account application already exists for this email address. Please sign in to resume or track your application.',
+      });
+    }
+    const seq = Object.keys(store.onboardingApplications).length + 1;
+    const appId = `CTB-${new Date().getFullYear()}-${String(seq).padStart(5, '0')}`;
+    const now = Date.now();
+    const record: LocalApplication = {
       appId,
       email,
       fullName,
@@ -894,849 +1158,351 @@ async function startServer() {
       currentStage: 'personal_information',
       completedStages: ['registration'],
       status: 'APPLICATION STARTED',
-      accountStatus: 'VERIFICATION PENDING',
+      accountStatus: 'APPLICATION STARTED',
       approvalType: null,
-      statusNote: 'Initial registration saved. Complete remaining onboarding stages to submit for verification.',
+      statusNote: '',
       personalInfo: null,
       kyc: null,
       accountConfig: null,
-      security: {
-        passwordConfigured: false,
-        passwordHash: null,
-        pinConfigured: false,
-        pinHash: null,
-        updatedAt: now,
-      },
+      passwordHash: null,
+      pinHash: null,
+      securityUpdatedAt: 0,
       demoAccount: null,
+      documents: {},
       createdAt: now,
       updatedAt: now,
       submittedAt: null,
       verificationDurationSeconds: null,
       verificationDeadline: null,
       approvedAt: null,
-      driveSync: {
-        status: 'queued',
-        folderName,
-        folderId: null,
-        subfolders: {},
-        lastSyncedAt: null,
-        lastError: null,
-        pendingSections: ['Registration Details'],
-        attempts: 0,
+    };
+    store.onboardingApplications[appId] = record;
+    addAudit(email, 'APPLICATION_STARTED', appId, 'Registered onboarding profile.');
+    persistDb();
+    const token = signToken({ sub: appId, email, name: fullName, role: 'customer', scope: 'onboarding' });
+    return res.status(201).json({ token, application: toPublicApplication(record), nextRoute: '/personal-information' });
+  });
+
+  app.post('/api/onboarding/login', async (req: Request, res: Response) => {
+    if (!(await verifyTurnstile(req.body?.turnstileToken, req.ip))) {
+      return res.status(403).json({ error: 'Security verification failed. Please retry the check.' });
+    }
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    const record = Object.values(store.onboardingApplications).find((a) => a.email === email);
+    if (!record || !verifySecret(password, record.passwordHash)) {
+      return res.status(401).json({ error: 'Invalid email or password.' });
+    }
+    const token = signToken({ sub: record.appId, email, name: record.fullName, role: 'customer', scope: 'onboarding' });
+    return res.json({ token, application: toPublicApplication(record) });
+  });
+
+  app.post('/api/onboarding/logout', (_req: Request, res: Response) => res.json({ ok: true }));
+
+  app.get('/api/onboarding/admin/applications', (req: Request, res: Response) => {
+    const admin = verifyToken(getBearer(req));
+    if (!admin || admin.role !== 'admin') return res.status(403).json({ error: 'Administrator access required.' });
+    const applications = Object.values(store.onboardingApplications)
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .map(toPublicApplication);
+    return res.json({
+      applications,
+      auditLogs: store.auditLogs,
+      settings: {
+        verificationDurationSeconds: Number(store.settings.verification_duration_seconds || 21600),
+        updatedAt: Date.now(),
       },
-    };
-
-    store.applications[appId] = record;
-    addAudit(email, 'APPLICATION_REGISTERED', appId, `Created registration for ${fullName} (${countryOfResidence}).`);
-    saveStore();
-
-    const token = signSessionToken(appId, email);
-    res.status(201).json({
-      token,
-      nextRoute: '/personal-information',
-      application: sanitizeApplication(record),
+      storageProvider: 'cloudflare-r2',
+      bucketLabel: 'FILES_BUCKET (Cloudflare R2)',
     });
   });
 
-  // --- Email + Password Customer Login ---
-  app.post('/api/onboarding/login', (req, res) => {
-    processDueVerifications();
-    const body = req.body as { email?: string; password?: string };
-    const email = String(body.email || '').trim().toLowerCase();
-    const password = String(body.password || '');
-
-    if (!isValidEmail(email)) {
-      res.status(400).json({ error: 'Enter a valid registered email address.' });
-      return;
-    }
-
-    const record = Object.values(store.applications).find((a) => a.email === email);
-    if (!record) {
-      res.status(401).json({ error: 'Invalid email address or password.' });
-      return;
-    }
-
-    if (!record.security.passwordConfigured || !record.security.passwordHash) {
-      res.status(403).json({
-        error:
-          'This application has not completed Security Setup yet. Please finish registration or create a new application.',
-      });
-      return;
-    }
-
-    if (!verifySecret(password, record.security.passwordHash)) {
-      res.status(401).json({ error: 'Invalid email address or password.' });
-      return;
-    }
-
-    addAudit(email, 'CUSTOMER_LOGIN', record.appId, 'Signed in with email and password.');
-    saveStore();
-
-    const token = signSessionToken(record.appId, record.email);
-    res.json({
-      token,
-      nextRoute: getNextStageRoute(record),
-      application: sanitizeApplication(record),
-    });
-  });
-
-  app.get('/api/onboarding/me', requireCustomer, (req, res) => {
-    processDueVerifications();
-    const record = store.applications[getReqAppId(req)];
-    res.json({
-      nextRoute: getNextStageRoute(record),
-      application: sanitizeApplication(record),
-    });
-  });
-
-  app.post('/api/onboarding/logout', (_req, res) => {
-    res.json({ ok: true });
-  });
-
-  // --- Stage 2: Personal Information ---
-  app.put('/api/onboarding/personal-information', requireCustomer, (req, res) => {
-    const record = store.applications[getReqAppId(req)];
-    const body = req.body as {
-      firstName?: string;
-      middleName?: string;
-      lastName?: string;
-      dateOfBirth?: string;
-      nationality?: string;
-      countryOfResidence?: string;
-      address?: Record<string, string>;
-    };
-
-    const firstName = String(body.firstName || '').trim();
-    const middleName = String(body.middleName || '').trim();
-    const lastName = String(body.lastName || '').trim();
-    const dateOfBirth = String(body.dateOfBirth || '').trim();
-    const nationality = String(body.nationality || '').trim();
-    const countryOfResidence = String(body.countryOfResidence || '').trim();
-    const addressInput = body.address && typeof body.address === 'object' ? body.address : {};
-
-    if (!firstName || !lastName || !dateOfBirth || !nationality || !countryOfResidence) {
-      res.status(400).json({ error: 'Please complete all compulsory personal information fields.' });
-      return;
-    }
-
-    const dobTime = Date.parse(dateOfBirth);
-    if (Number.isNaN(dobTime)) {
-      res.status(400).json({ error: 'Please provide a valid date of birth.' });
-      return;
-    }
-    const ageYears = (Date.now() - dobTime) / (1000 * 60 * 60 * 24 * 365.25);
-    if (ageYears < 18) {
-      res.status(400).json({ error: 'Applicants must be at least 18 years old.' });
-      return;
-    }
-
-    const cleanAddress: Record<string, string> = {};
-    for (const [k, v] of Object.entries(addressInput)) {
-      if (typeof v === 'string') {
-        cleanAddress[k.slice(0, 60)] = v.trim().slice(0, 200);
-      }
-    }
-
-    record.personalInfo = {
-      firstName: firstName.slice(0, 60),
-      middleName: middleName.slice(0, 60),
-      lastName: lastName.slice(0, 60),
-      dateOfBirth,
-      nationality: nationality.slice(0, 80),
-      countryOfResidence: countryOfResidence.slice(0, 80),
-      address: cleanAddress,
-    };
-    record.countryOfResidence = record.personalInfo.countryOfResidence;
-    record.fullName = [firstName, middleName, lastName].filter(Boolean).join(' ').slice(0, 120);
-
-    if (!record.completedStages.includes('personal_information')) {
-      record.completedStages.push('personal_information');
-    }
-    if (record.currentStage === 'personal_information') {
-      record.currentStage = 'identity_verification';
-    }
-    if (record.status === 'APPLICATION STARTED') {
-      record.status = 'INFORMATION SUBMITTED';
-    }
-    record.updatedAt = Date.now();
-    queueDriveSection(record, 'Personal Information');
-    addAudit(record.email, 'PERSONAL_INFO_SAVED', record.appId, 'Saved personal details and residential address.');
-    saveStore();
-
-    res.json({
-      nextRoute: '/identity-verification',
-      application: sanitizeApplication(record),
-    });
-  });
-
-  // --- Stage 3: Identity Document Uploads ---
-  app.post('/api/onboarding/identity-verification/upload', requireCustomer, (req, res) => {
-    const record = store.applications[getReqAppId(req)];
-    if (!record.completedStages.includes('personal_information')) {
-      res.status(400).json({ error: 'Please complete Personal Information before uploading documents.' });
-      return;
-    }
-
-    const body = req.body as {
-      side?: 'front' | 'back';
-      fileName?: string;
-      mimeType?: string;
-      base64Data?: string;
-    };
-
-    const side = body.side === 'back' ? 'back' : 'front';
-    const rawName = path.basename(String(body.fileName || 'document'));
-    const ext = path.extname(rawName).toLowerCase();
-    const mimeType = String(body.mimeType || '').toLowerCase();
-    const base64Data = String(body.base64Data || '');
-
-    if (!ALLOWED_EXTENSIONS.has(ext) || !ALLOWED_MIME_TYPES.has(mimeType)) {
-      res.status(400).json({ error: 'Only JPG, JPEG, PNG, and PDF files are supported.' });
-      return;
-    }
-    if (!base64Data) {
-      res.status(400).json({ error: 'Uploaded file content is missing.' });
-      return;
-    }
-
-    const buffer = Buffer.from(base64Data, 'base64');
-    if (buffer.length === 0 || buffer.length > MAX_UPLOAD_BYTES) {
-      res.status(400).json({ error: 'File size must be between 1 byte and 5 MB.' });
-      return;
-    }
-    if (!validateMagicBytes(buffer, ext)) {
-      res.status(400).json({ error: 'File contents do not match the selected document format.' });
-      return;
-    }
-
-    const storedFileName = `${side}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
-    const safePath = getSafeUploadPath(record.appId, storedFileName);
-
-    // Clean up previous file for this side if replaced
-    const existingMeta = record.kyc ? (side === 'front' ? record.kyc.frontDoc : record.kyc.backDoc) : null;
-    if (existingMeta) {
-      try {
-        const oldPath = getSafeUploadPath(record.appId, existingMeta.storedFileName);
-        if (fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
-      } catch {
-        // ignore cleanup errors
-      }
-    }
-
-    fs.writeFileSync(safePath, buffer);
-
-    if (!record.kyc) {
-      record.kyc = {
-        documentType: '',
-        documentNumber: '',
-        issueDate: '',
-        expiryDate: '',
-        issuingCountry: record.countryOfResidence,
-        frontDoc: null,
-        backDoc: null,
-        verificationStatus: 'VERIFICATION PENDING',
-      };
-    }
-
-    const docMeta: UploadedDocMeta = {
-      side,
-      originalName: rawName.slice(0, 120),
-      storedFileName,
-      mimeType: mimeType === 'image/jpg' ? 'image/jpeg' : mimeType,
-      sizeBytes: buffer.length,
-      uploadedAt: Date.now(),
-      driveFileId: null,
-    };
-
-    if (side === 'front') record.kyc.frontDoc = docMeta;
-    else record.kyc.backDoc = docMeta;
-
-    record.updatedAt = Date.now();
-    queueDriveSection(record, 'Identity Documents');
-    addAudit(record.email, 'KYC_DOCUMENT_UPLOADED', record.appId, `Uploaded ${side} document (${docMeta.originalName}).`);
-    saveStore();
-
-    res.status(201).json({
-      document: {
-        side: docMeta.side,
-        originalName: docMeta.originalName,
-        mimeType: docMeta.mimeType,
-        sizeBytes: docMeta.sizeBytes,
-        uploadedAt: docMeta.uploadedAt,
-        driveFileId: null,
+  app.get('/api/onboarding/admin/settings', (req: Request, res: Response) => {
+    const admin = verifyToken(getBearer(req));
+    if (!admin || admin.role !== 'admin') return res.status(403).json({ error: 'Administrator access required.' });
+    return res.json({
+      settings: {
+        verificationDurationSeconds: Number(store.settings.verification_duration_seconds || 21600),
+        updatedAt: Date.now(),
       },
-      application: sanitizeApplication(record),
     });
   });
 
-  app.delete('/api/onboarding/identity-verification/upload/:side', requireCustomer, (req, res) => {
-    const record = store.applications[getReqAppId(req)];
-    const side = req.params.side === 'back' ? 'back' : 'front';
-    if (record.kyc) {
-      const target = side === 'front' ? record.kyc.frontDoc : record.kyc.backDoc;
-      if (target) {
-        try {
-          const oldPath = getSafeUploadPath(record.appId, target.storedFileName);
-          if (fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
-        } catch {
-          // ignore
+  app.post('/api/onboarding/admin/settings', (req: Request, res: Response) => {
+    const admin = verifyToken(getBearer(req));
+    if (!admin || admin.role !== 'admin') return res.status(403).json({ error: 'Administrator access required.' });
+    const secs = Math.max(10, Math.min(60 * 60 * 24 * 30, Math.round(Number(req.body?.verificationDurationSeconds || 21600))));
+    store.settings.verification_duration_seconds = String(secs);
+    if (req.body?.recalculatePending) {
+      const deadline = Date.now() + secs * 1000;
+      for (const a of Object.values(store.onboardingApplications)) {
+        if (a.status === 'VERIFICATION PENDING') {
+          a.verificationDurationSeconds = secs;
+          a.verificationDeadline = deadline;
+          a.updatedAt = Date.now();
         }
       }
-      if (side === 'front') record.kyc.frontDoc = null;
-      else record.kyc.backDoc = null;
-      record.updatedAt = Date.now();
-      saveStore();
     }
-    res.json({ application: sanitizeApplication(record) });
+    addAudit(admin.email, 'TIMER_UPDATED', null, `Verification timer set to ${secs}s.`);
+    persistDb();
+    return res.json({ settings: { verificationDurationSeconds: secs, updatedAt: Date.now() } });
   });
 
-  app.get('/api/onboarding/identity-verification/document/:side', requireCustomer, (req, res) => {
-    const record = store.applications[getReqAppId(req)];
+  app.get('/api/onboarding/admin/applications/:appId/document/:side', (req: Request, res: Response) => {
+    const admin = verifyToken(getBearer(req));
+    if (!admin || admin.role !== 'admin') return res.status(403).json({ error: 'Administrator access required.' });
+    const record = store.onboardingApplications[String(req.params.appId)];
     const side = req.params.side === 'back' ? 'back' : 'front';
-    const meta = side === 'front' ? record.kyc?.frontDoc : record.kyc?.backDoc;
-    if (!meta) {
-      res.status(404).json({ error: 'Document not found.' });
-      return;
-    }
-    const safePath = getSafeUploadPath(record.appId, meta.storedFileName);
-    if (!fs.existsSync(safePath)) {
-      res.status(404).json({ error: 'Document file missing on server.' });
-      return;
-    }
-    res.setHeader('Content-Type', meta.mimeType);
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.sendFile(safePath);
+    const doc = record?.documents?.[side];
+    if (!doc) return res.status(404).json({ error: 'Document not found.' });
+    const resolved = safeResolveR2(doc.r2Key);
+    if (!resolved || !fs.existsSync(resolved)) return res.status(404).json({ error: 'File object missing.' });
+    res.setHeader('Content-Type', doc.mimeType);
+    res.setHeader('Cache-Control', 'private, no-store');
+    return res.sendFile(resolved);
   });
 
-  app.put('/api/onboarding/identity-verification', requireCustomer, (req, res) => {
-    const record = store.applications[getReqAppId(req)];
-    if (!record.completedStages.includes('personal_information')) {
-      res.status(400).json({ error: 'Complete Personal Information first.' });
-      return;
-    }
-
-    const body = req.body as {
-      documentType?: string;
-      documentNumber?: string;
-      issueDate?: string;
-      expiryDate?: string;
-      issuingCountry?: string;
-    };
-
-    const documentType = String(body.documentType || '').trim();
-    const documentNumber = String(body.documentNumber || '').trim();
-    const issueDate = String(body.issueDate || '').trim();
-    const expiryDate = String(body.expiryDate || '').trim();
-    const issuingCountry = String(body.issuingCountry || '').trim();
-
-    if (!documentType || !documentNumber || !issuingCountry) {
-      res.status(400).json({ error: 'Select document type, number, and issuing country.' });
-      return;
-    }
-    if (!record.kyc?.frontDoc) {
-      res.status(400).json({ error: 'Please upload the front image or PDF of your identification document.' });
-      return;
-    }
-
-    record.kyc = {
-      documentType: documentType.slice(0, 80),
-      documentNumber: documentNumber.slice(0, 80),
-      issueDate,
-      expiryDate,
-      issuingCountry: issuingCountry.slice(0, 80),
-      frontDoc: record.kyc.frontDoc,
-      backDoc: record.kyc.backDoc,
-      verificationStatus: 'VERIFICATION PENDING',
-    };
-
-    if (!record.completedStages.includes('identity_verification')) {
-      record.completedStages.push('identity_verification');
-    }
-    if (record.currentStage === 'identity_verification') {
-      record.currentStage = 'account_configuration';
-    }
+  app.post('/api/onboarding/admin/applications/:appId/status', async (req: Request, res: Response) => {
+    const admin = verifyToken(getBearer(req));
+    if (!admin || admin.role !== 'admin') return res.status(403).json({ error: 'Administrator access required.' });
+    const record = store.onboardingApplications[String(req.params.appId)];
+    if (!record) return res.status(404).json({ error: 'Application not found.' });
+    const status = String(req.body?.status) as ApplicationStatus;
+    const note = String(req.body?.note || '').trim().slice(0, 500);
+    record.status = status;
+    record.accountStatus = status;
+    record.statusNote = note;
     record.updatedAt = Date.now();
-    queueDriveSection(record, 'Identity Documents');
-    addAudit(record.email, 'KYC_SUBMITTED', record.appId, `Submitted ${documentType} details (VERIFICATION PENDING).`);
-    saveStore();
-
-    res.json({
-      nextRoute: '/account-configuration',
-      application: sanitizeApplication(record),
-    });
-  });
-
-  // --- Stage 4: Account Configuration ---
-  app.put('/api/onboarding/account-configuration', requireCustomer, (req, res) => {
-    const record = store.applications[getReqAppId(req)];
-    if (!record.completedStages.includes('identity_verification')) {
-      res.status(400).json({ error: 'Complete Identity Verification first.' });
-      return;
+    if (status === 'APPROVED') {
+      record.approvalType = 'DEMO APPROVAL';
+      record.approvedAt = record.approvedAt || Date.now();
+      if (!record.demoAccount) {
+        record.demoAccount = {
+          demoAccountNumber: deriveAccNo(record.appId, '8409'),
+          demoIban: `GB29CYTI${String(Math.abs(record.appId.length * 7919) % 10000000000).padStart(10, '0')}`,
+          demoRoutingRef: 'CYTIGB2LXXX',
+          demoCardLast4: String((Date.now() % 9000) + 1000),
+          demoCardExpiry: '12/30',
+          demoCardLabel: 'Cytitrustfund Global Debit',
+          demoBalance: 0,
+          demoLedger: [],
+        };
+      }
     }
-
-    const body = req.body as {
-      accountType?: string;
-      baseCurrency?: string;
-      additionalCurrencies?: string[];
-      statementPreference?: string;
-      emailAlerts?: boolean;
-      smsAlerts?: boolean;
-      acceptedTerms?: boolean;
-    };
-
-    if (body.acceptedTerms !== true) {
-      res.status(400).json({ error: 'You must agree to the Terms and Conditions and Privacy Policy.' });
-      return;
-    }
-    const accountType = String(body.accountType || '').trim();
-    const baseCurrency = String(body.baseCurrency || '').trim().toUpperCase();
-    if (!accountType || !baseCurrency) {
-      res.status(400).json({ error: 'Select an account type and preferred base currency.' });
-      return;
-    }
-
-    const additionalCurrencies = Array.isArray(body.additionalCurrencies)
-      ? body.additionalCurrencies
-          .map((c) => String(c).trim().toUpperCase())
-          .filter((c) => c && c !== baseCurrency)
-          .slice(0, 6)
-      : [];
-
-    record.accountConfig = {
-      accountType: accountType.slice(0, 60),
-      baseCurrency: baseCurrency.slice(0, 10),
-      additionalCurrencies,
-      statementPreference: String(body.statementPreference || 'digital').slice(0, 40),
-      emailAlerts: Boolean(body.emailAlerts),
-      smsAlerts: Boolean(body.smsAlerts),
-      acceptedTerms: true,
-      acceptedTermsAt: Date.now(),
-    };
-
-    if (!record.completedStages.includes('account_configuration')) {
-      record.completedStages.push('account_configuration');
-    }
-    if (record.currentStage === 'account_configuration') {
-      record.currentStage = 'security_setup';
-    }
-    record.updatedAt = Date.now();
-    queueDriveSection(record, 'Account Configuration');
-    addAudit(
-      record.email,
-      'ACCOUNT_CONFIG_SAVED',
-      record.appId,
-      `Configured ${accountType} (${baseCurrency}).`
-    );
-    saveStore();
-
-    res.json({
-      nextRoute: '/security-setup',
-      application: sanitizeApplication(record),
-    });
-  });
-
-  // --- Stage 5: Security Setup (Password + Transaction PIN ONLY) ---
-  app.put('/api/onboarding/security-setup', requireCustomer, (req, res) => {
-    const record = store.applications[getReqAppId(req)];
-    if (!record.completedStages.includes('account_configuration')) {
-      res.status(400).json({ error: 'Complete Account Configuration first.' });
-      return;
-    }
-
-    const body = req.body as {
-      password?: string;
-      confirmPassword?: string;
-      transactionPin?: string;
-      confirmTransactionPin?: string;
-    };
-
-    const password = String(body.password || '');
-    const confirmPassword = String(body.confirmPassword || '');
-    const transactionPin = String(body.transactionPin || '');
-    const confirmTransactionPin = String(body.confirmTransactionPin || '');
-
-    if (password.length < 8) {
-      res.status(400).json({ error: 'Password must be at least 8 characters long.' });
-      return;
-    }
-    if (!/[A-Z]/.test(password) || !/[a-z]/.test(password) || !/\d/.test(password)) {
-      res.status(400).json({
-        error: 'Password must include uppercase, lowercase, and at least one number.',
+    addAudit(admin.email, 'STATUS_UPDATED', record.appId, `Application marked ${status}. ${note}`);
+    persistDb();
+    const cfg = (record.accountConfig || {}) as { emailAlerts?: boolean };
+    if (record.email && cfg.emailAlerts !== false) {
+      await sendEmailAlert({
+        to: record.email,
+        subject: `Application Update (${record.appId}): ${status}`,
+        heading: `Application Status: ${status}`,
+        text: `Hello ${record.fullName},\n\nYour Cytitrustfund Bank Plc account application (${record.appId}) has been updated to: ${status}.${note ? `\n\nReviewer note: ${note}` : ''}`,
+        idempotencyKey: `onb-${record.appId}-${status}-${record.updatedAt}`,
       });
-      return;
     }
-    if (password !== confirmPassword) {
-      res.status(400).json({ error: 'Passwords do not match.' });
-      return;
-    }
-    if (!/^\d{4,6}$/.test(transactionPin)) {
-      res.status(400).json({ error: 'Transaction PIN must be 4 to 6 numeric digits.' });
-      return;
-    }
-    if (transactionPin !== confirmTransactionPin) {
-      res.status(400).json({ error: 'Transaction PIN entries do not match.' });
-      return;
-    }
+    return res.json({ application: toPublicApplication(record) });
+  });
 
-    const now = Date.now();
-    const durationSeconds = store.settings.verificationDurationSeconds;
+  function requireOnboarding(req: Request, res: Response): LocalApplication | null {
+    const s = verifyToken(getBearer(req));
+    if (!s || s.scope !== 'onboarding') {
+      res.status(401).json({ error: 'Onboarding session required.' });
+      return null;
+    }
+    const record = store.onboardingApplications[s.sub];
+    if (!record) {
+      res.status(404).json({ error: 'Application not found.' });
+      return null;
+    }
+    return record;
+  }
 
-    record.security = {
-      passwordConfigured: true,
-      passwordHash: hashSecret(password),
-      pinConfigured: true,
-      pinHash: hashSecret(transactionPin),
-      updatedAt: now,
+  app.get('/api/onboarding/me', (req: Request, res: Response) => {
+    const record = requireOnboarding(req, res);
+    if (!record) return;
+    return res.json({ application: toPublicApplication(record) });
+  });
+
+  app.post('/api/onboarding/personal-information', (req: Request, res: Response) => {
+    const record = requireOnboarding(req, res);
+    if (!record) return;
+    record.personalInfo = req.body;
+    if (!record.completedStages.includes('personal_information')) record.completedStages.push('personal_information');
+    record.currentStage = 'identity_verification';
+    record.status = 'INFORMATION SUBMITTED';
+    record.accountStatus = 'INFORMATION SUBMITTED';
+    record.updatedAt = Date.now();
+    persistDb();
+    return res.json({ application: toPublicApplication(record), nextRoute: '/identity-verification' });
+  });
+
+  app.post('/api/onboarding/identity-verification/upload', (req: Request, res: Response) => {
+    const record = requireOnboarding(req, res);
+    if (!record) return;
+    const side: 'front' | 'back' = req.body?.side === 'back' ? 'back' : 'front';
+    const originalName = String(req.body?.fileName || 'document.png').slice(0, 180);
+    const mimeType = String(req.body?.mimeType || 'image/png').toLowerCase();
+    const b64 = String(req.body?.dataBase64 || '').replace(/^data:[^;]+;base64,/, '');
+    const ext = path.extname(originalName).toLowerCase();
+    if (!ALLOWED_EXTENSIONS.has(ext) || !ALLOWED_MIME_TYPES.has(mimeType)) {
+      return res.status(400).json({ error: 'Only JPG, PNG, and PDF files are permitted.' });
+    }
+    const bytes = Buffer.from(b64, 'base64');
+    if (bytes.length === 0 || bytes.length > MAX_UPLOAD_BYTES) {
+      return res.status(400).json({ error: 'File must be between 1 byte and 5 MB.' });
+    }
+    const safeApp = record.appId.replace(/[^a-zA-Z0-9_-]/g, '');
+    const r2Key = `kyc/${safeApp}/${side}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}${ext}`;
+    const fullPath = safeResolveR2(r2Key);
+    if (!fullPath) return res.status(400).json({ error: 'Invalid upload path.' });
+    fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+    fs.writeFileSync(fullPath, bytes);
+
+    record.documents[side] = {
+      side,
+      r2Key,
+      originalName,
+      mimeType,
+      sizeBytes: bytes.length,
+      uploadedAt: Date.now(),
     };
+    record.updatedAt = Date.now();
+    addAudit(record.email, 'DOCUMENT_UPLOADED_R2', record.appId, `Uploaded ${side} ID document.`);
+    persistDb();
+    return res.json({ application: toPublicApplication(record) });
+  });
 
-    if (!record.completedStages.includes('security_setup')) {
-      record.completedStages.push('security_setup');
+  app.delete('/api/onboarding/identity-verification/upload/:side', (req: Request, res: Response) => {
+    const record = requireOnboarding(req, res);
+    if (!record) return;
+    const side: 'front' | 'back' = req.params.side === 'back' ? 'back' : 'front';
+    const prev = record.documents[side];
+    if (prev) {
+      const resolved = safeResolveR2(prev.r2Key);
+      if (resolved && fs.existsSync(resolved)) fs.unlinkSync(resolved);
+      delete record.documents[side];
+      record.updatedAt = Date.now();
+      persistDb();
     }
+    return res.json({ application: toPublicApplication(record) });
+  });
 
+  app.get('/api/onboarding/identity-verification/document/:side', (req: Request, res: Response) => {
+    const record = requireOnboarding(req, res);
+    if (!record) return;
+    const side: 'front' | 'back' = req.params.side === 'back' ? 'back' : 'front';
+    const doc = record.documents[side];
+    if (!doc) return res.status(404).json({ error: 'Document not found.' });
+    const resolved = safeResolveR2(doc.r2Key);
+    if (!resolved || !fs.existsSync(resolved)) return res.status(404).json({ error: 'File object missing.' });
+    res.setHeader('Content-Type', doc.mimeType);
+    res.setHeader('Cache-Control', 'private, no-store');
+    return res.sendFile(resolved);
+  });
+
+  app.post('/api/onboarding/identity-verification', (req: Request, res: Response) => {
+    const record = requireOnboarding(req, res);
+    if (!record) return;
+    record.kyc = { ...req.body, verificationStatus: 'VERIFICATION PENDING' };
+    if (!record.completedStages.includes('identity_verification')) record.completedStages.push('identity_verification');
+    record.currentStage = 'account_configuration';
+    record.updatedAt = Date.now();
+    persistDb();
+    return res.json({ application: toPublicApplication(record), nextRoute: '/account-configuration' });
+  });
+
+  app.post('/api/onboarding/account-configuration', (req: Request, res: Response) => {
+    const record = requireOnboarding(req, res);
+    if (!record) return;
+    record.accountConfig = { ...req.body, acceptedTermsAt: Date.now() };
+    if (!record.completedStages.includes('account_configuration')) record.completedStages.push('account_configuration');
+    record.currentStage = 'security_setup';
+    record.updatedAt = Date.now();
+    persistDb();
+    return res.json({ application: toPublicApplication(record), nextRoute: '/security-setup' });
+  });
+
+  app.post('/api/onboarding/security-setup', async (req: Request, res: Response) => {
+    const record = requireOnboarding(req, res);
+    if (!record) return;
+    const password = String(req.body?.password || '');
+    const pin = String(req.body?.pin || '');
+    if (password.length < 8) return res.status(400).json({ error: 'Password must be at least 8 characters.' });
+    if (!/^\d{4,6}$/.test(pin)) return res.status(400).json({ error: 'Security PIN must be 4 to 6 digits.' });
+    const secs = Number(store.settings.verification_duration_seconds || 21600);
+    const now = Date.now();
+    record.passwordHash = hashSecret(password);
+    record.pinHash = hashSecret(pin);
+    record.securityUpdatedAt = now;
+    if (!record.completedStages.includes('security_setup')) record.completedStages.push('security_setup');
     record.currentStage = 'account_verification';
     record.status = 'VERIFICATION PENDING';
     record.accountStatus = 'VERIFICATION PENDING';
-    record.approvalType = null;
-    record.approvedAt = null;
     record.submittedAt = now;
-    record.verificationDurationSeconds = durationSeconds;
-    record.verificationDeadline = now + durationSeconds * 1000;
-    record.statusNote = `Your account has been created and is awaiting verification. Scheduled test approval window: ${durationSeconds} second(s).`;
+    record.verificationDurationSeconds = secs;
+    record.verificationDeadline = now + secs * 1000;
     record.updatedAt = now;
+    addAudit(record.email, 'APPLICATION_SUBMITTED', record.appId, 'Security credentials set and queued for review.');
+    persistDb();
+    const cfg = (record.accountConfig || {}) as { emailAlerts?: boolean };
+    if (record.email && cfg.emailAlerts !== false) {
+      await sendEmailAlert({
+        to: record.email,
+        subject: `Application Received — ${record.appId}`,
+        heading: 'Onboarding Application Submitted',
+        text: `Hello ${record.fullName},\n\nWe have received your Cytitrustfund Bank Plc onboarding application (${record.appId}). It is now queued for verification review.`,
+        idempotencyKey: `onb-${record.appId}-submitted`,
+      });
+    }
+    return res.json({ application: toPublicApplication(record), nextRoute: '/account-verification' });
+  });
 
+  app.post('/api/onboarding/complete-verification-screen', (req: Request, res: Response) => {
+    const record = requireOnboarding(req, res);
+    if (!record) return;
+    if (!record.completedStages.includes('account_verification')) record.completedStages.push('account_verification');
+    record.updatedAt = Date.now();
+    persistDb();
+    return res.json({ application: toPublicApplication(record) });
+  });
+
+  app.post('/api/onboarding/fund-demo', (req: Request, res: Response) => {
+    const record = requireOnboarding(req, res);
+    if (!record) return;
+    if (record.status !== 'APPROVED') return res.status(400).json({ error: 'Funding is available once approved.' });
+    const amount = roundMoney(Number(req.body?.amount));
+    if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000) {
+      return res.status(400).json({ error: 'Enter a valid amount between 0.01 and 1,000,000.00.' });
+    }
+    const baseCurrency = String((record.accountConfig as { baseCurrency?: string } | null)?.baseCurrency || 'USD');
     if (!record.demoAccount) {
-      record.demoAccount = generateDemoAccount(record.appId);
+      record.demoAccount = {
+        demoAccountNumber: deriveAccNo(record.appId, '8409'),
+        demoIban: '',
+        demoRoutingRef: 'CYTIGB2LXXX',
+        demoCardLast4: '4821',
+        demoCardExpiry: '12/30',
+        demoCardLabel: 'Cytitrustfund Global Debit',
+        demoBalance: 0,
+        demoLedger: [],
+      };
     }
-
-    queueDriveSection(record, 'Application Status');
-    addAudit(
-      record.email,
-      'SECURITY_CONFIGURED_AND_SUBMITTED',
-      record.appId,
-      `Application submitted (VERIFICATION PENDING; deadline in ${durationSeconds}s).`
-    );
-    saveStore();
-
-    res.json({
-      nextRoute: '/account-verification',
-      application: sanitizeApplication(record),
-    });
-  });
-
-  // --- Stage 6: Mark Verification Processing Screen Completed ---
-  app.post('/api/onboarding/complete-verification-screen', requireCustomer, (req, res) => {
-    processDueVerifications();
-    const record = store.applications[getReqAppId(req)];
-    if (!record.completedStages.includes('account_verification')) {
-      record.completedStages.push('account_verification');
-    }
-    if (record.currentStage === 'account_verification') {
-      record.currentStage = 'completed';
-    }
-    record.updatedAt = Date.now();
-    saveStore();
-    res.json({
-      application: sanitizeApplication(record),
-    });
-  });
-
-  // --- Demo Fund Account (Simulation Only) ---
-  app.post('/api/onboarding/fund-demo', requireCustomer, (req, res) => {
-    processDueVerifications();
-    const record = store.applications[getReqAppId(req)];
-    if (record.status !== 'APPROVED' || !record.demoAccount) {
-      res.status(403).json({
-        error: 'Fund Account becomes available once your application status is APPROVED.',
-      });
-      return;
-    }
-
-    const body = req.body as { amount?: number; method?: string };
-    const amount = Number(body.amount);
-    if (!Number.isFinite(amount) || amount <= 0 || amount > 1000000) {
-      res.status(400).json({ error: 'Enter a valid demo funding amount (1.00 to 1,000,000.00).' });
-      return;
-    }
-
-    const rounded = Math.round(amount * 100) / 100;
-    const entry: DemoFundingEntry = {
-      id: `demo_${Date.now()}`,
-      amount: rounded,
-      currency: record.accountConfig?.baseCurrency || 'USD',
-      method: String(body.method || 'DEMO Bank Transfer').slice(0, 60),
-      reference: `DEMO-${Date.now().toString().slice(-6)}`,
+    record.demoAccount.demoBalance = roundMoney(record.demoAccount.demoBalance + amount);
+    record.demoAccount.demoLedger.unshift({
+      id: genId('fd'),
+      amount,
+      currency: baseCurrency,
+      method: String(req.body?.method || 'Bank Transfer').slice(0, 80),
+      reference: genRef(),
       createdAt: Date.now(),
-    };
-    record.demoAccount.demoBalance = Math.round((record.demoAccount.demoBalance + rounded) * 100) / 100;
-    record.demoAccount.demoLedger.unshift(entry);
+    });
     record.updatedAt = Date.now();
-    addAudit(
-      record.email,
-      'DEMO_FUND_ADDED',
-      record.appId,
-      `Added DEMO ${rounded} ${entry.currency} (${entry.method}).`
-    );
-    saveStore();
-
-    res.json({ application: sanitizeApplication(record) });
+    persistDb();
+    return res.json({ application: toPublicApplication(record) });
   });
 
-  // --- Administrator Onboarding Settings & Review Endpoints ---
-  app.get('/api/onboarding/admin/settings', async (req, res) => {
-    const admin = await verifyFirebaseAdminRequest(req);
-    if (!admin) {
-      res.status(403).json({ error: 'Administrator verification required.' });
-      return;
-    }
-    processDueVerifications();
-    res.json({
-      verificationDurationSeconds: store.settings.verificationDurationSeconds,
-      updatedAt: store.settings.updatedAt,
-      updatedBy: store.settings.updatedBy,
-      masterDriveFolderName: MASTER_DRIVE_FOLDER_NAME,
-      designatedDriveAccount: DESIGNATED_DRIVE_ACCOUNT,
-      presets: [
-        { label: '30 seconds', seconds: 30 },
-        { label: '1 minute', seconds: 60 },
-        { label: '5 minutes', seconds: 300 },
-        { label: '1 hour', seconds: 3600 },
-        { label: '6 hours', seconds: 21600 },
-      ],
-    });
-  });
-
-  app.put('/api/onboarding/admin/settings', async (req, res) => {
-    const admin = await verifyFirebaseAdminRequest(req);
-    if (!admin) {
-      res.status(403).json({ error: 'Administrator verification required.' });
-      return;
-    }
-
-    const body = req.body as {
-      verificationDurationSeconds?: number;
-      recalculatePending?: boolean;
-    };
-
-    const seconds = Math.round(Number(body.verificationDurationSeconds));
-    if (!Number.isFinite(seconds) || seconds < 10 || seconds > 604800) {
-      res.status(400).json({
-        error: 'Verification duration must be between 10 seconds and 604,800 seconds (7 days).',
-      });
-      return;
-    }
-
-    const now = Date.now();
-    store.settings.verificationDurationSeconds = seconds;
-    store.settings.updatedAt = now;
-    store.settings.updatedBy = admin.email;
-
-    let updatedPendingCount = 0;
-    if (body.recalculatePending) {
-      for (const record of Object.values(store.applications)) {
-        if (record.status === 'VERIFICATION PENDING' && isApplicationComplete(record)) {
-          record.verificationDurationSeconds = seconds;
-          record.verificationDeadline = now + seconds * 1000;
-          record.updatedAt = now;
-          updatedPendingCount += 1;
-        }
-      }
-    }
-
-    addAudit(
-      admin.email,
-      'VERIFICATION_TIMER_UPDATED',
-      null,
-      `Set verification period to ${seconds}s${updatedPendingCount ? ` (recalculated ${updatedPendingCount} pending)` : ''}.`
-    );
-    saveStore();
-
-    res.json({
-      verificationDurationSeconds: store.settings.verificationDurationSeconds,
-      updatedAt: store.settings.updatedAt,
-      updatedBy: store.settings.updatedBy,
-      updatedPendingCount,
-    });
-  });
-
-  app.get('/api/onboarding/admin/applications', async (req, res) => {
-    const admin = await verifyFirebaseAdminRequest(req);
-    if (!admin) {
-      res.status(403).json({ error: 'Administrator verification required.' });
-      return;
-    }
-    processDueVerifications();
-
-    const applications = Object.values(store.applications)
-      .sort((a, b) => b.updatedAt - a.updatedAt)
-      .map(sanitizeApplication);
-
-    res.json({
-      applications,
-      settings: store.settings,
-      masterDriveFolderName: MASTER_DRIVE_FOLDER_NAME,
-      designatedDriveAccount: DESIGNATED_DRIVE_ACCOUNT,
-      auditLogs: store.auditLogs.slice(0, 50),
-    });
-  });
-
-  app.get(
-    '/api/onboarding/admin/applications/:appId/document/:side',
-    async (req, res) => {
-      const admin = await verifyFirebaseAdminRequest(req);
-      if (!admin) {
-        res.status(403).json({ error: 'Administrator verification required.' });
-        return;
-      }
-      const record = store.applications[req.params.appId];
-      if (!record) {
-        res.status(404).json({ error: 'Application not found.' });
-        return;
-      }
-      const side = req.params.side === 'back' ? 'back' : 'front';
-      const meta = side === 'front' ? record.kyc?.frontDoc : record.kyc?.backDoc;
-      if (!meta) {
-        res.status(404).json({ error: 'Document not uploaded.' });
-        return;
-      }
-      const safePath = getSafeUploadPath(record.appId, meta.storedFileName);
-      if (!fs.existsSync(safePath)) {
-        res.status(404).json({ error: 'Document file missing.' });
-        return;
-      }
-      res.setHeader('Content-Type', meta.mimeType);
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.sendFile(safePath);
-    }
-  );
-
-  app.patch('/api/onboarding/admin/applications/:appId/status', async (req, res) => {
-    const admin = await verifyFirebaseAdminRequest(req);
-    if (!admin) {
-      res.status(403).json({ error: 'Administrator verification required.' });
-      return;
-    }
-
-    const record = store.applications[req.params.appId];
-    if (!record) {
-      res.status(404).json({ error: 'Application not found.' });
-      return;
-    }
-
-    const body = req.body as { status?: ApplicationStatus; note?: string };
-    const allowed: ApplicationStatus[] = [
-      'VERIFICATION PENDING',
-      'UNDER REVIEW',
-      'APPROVED',
-      'REJECTED',
-    ];
-    if (!body.status || !allowed.includes(body.status)) {
-      res.status(400).json({ error: 'Invalid status value.' });
-      return;
-    }
-
-    const now = Date.now();
-    record.status = body.status;
-    record.accountStatus = body.status;
-    record.statusNote = String(body.note || '').trim().slice(0, 500);
-    record.updatedAt = now;
-
-    if (body.status === 'APPROVED') {
-      record.approvalType = 'DEMO APPROVAL';
-      record.approvedAt = now;
-      if (record.kyc) record.kyc.verificationStatus = 'APPROVED';
-      if (!record.demoAccount) record.demoAccount = generateDemoAccount(record.appId);
-    } else if (body.status === 'REJECTED') {
-      record.approvalType = null;
-      record.verificationDeadline = null;
-      if (record.kyc) record.kyc.verificationStatus = 'REJECTED';
-    } else if (body.status === 'VERIFICATION PENDING') {
-      record.approvalType = null;
-      record.approvedAt = null;
-      if (isApplicationComplete(record)) {
-        const secs = store.settings.verificationDurationSeconds;
-        record.verificationDurationSeconds = secs;
-        record.verificationDeadline = now + secs * 1000;
-      }
-      if (record.kyc) record.kyc.verificationStatus = 'VERIFICATION PENDING';
-    }
-
-    queueDriveSection(record, 'Application Status');
-    addAudit(admin.email, 'ADMIN_STATUS_CHANGE', record.appId, `Set status to ${body.status}.`);
-    saveStore();
-
-    res.json({ application: sanitizeApplication(record) });
-  });
-
-  // --- Google Drive Folder & Document Sync Endpoint ---
-  app.post('/api/onboarding/admin/drive/sync', async (req, res) => {
-    const admin = await verifyFirebaseAdminRequest(req);
-    if (!admin) {
-      res.status(403).json({ error: 'Administrator verification required.' });
-      return;
-    }
-
-    const driveToken = String(req.headers['x-google-drive-token'] || '').trim();
-    if (!driveToken) {
-      res.status(400).json({
-        error: 'Google Drive access token missing. Connect Google Drive first to sync records.',
-      });
-      return;
-    }
-
-    const targetAppId = (req.body as { appId?: string } | undefined)?.appId;
-    const targets = targetAppId
-      ? store.applications[targetAppId]
-        ? [store.applications[targetAppId]]
-        : []
-      : Object.values(store.applications);
-
-    if (targets.length === 0) {
-      res.json({ synced: 0, failed: 0, errors: [] });
-      return;
-    }
-
-    let masterFolderId: string;
-    try {
-      masterFolderId = await driveFindOrCreateFolder(
-        driveToken,
-        MASTER_DRIVE_FOLDER_NAME,
-        null
-      );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to access Google Drive.';
-      res.status(502).json({ error: msg });
-      return;
-    }
-
-    let synced = 0;
-    let failed = 0;
-    const errors: Array<{ appId: string; error: string }> = [];
-
-    for (const record of targets) {
-      try {
-        await syncApplicationToDrive(record, driveToken, masterFolderId);
-        synced += 1;
-        addAudit(
-          admin.email,
-          'DRIVE_SYNC_OK',
-          record.appId,
-          `Synced folder "${record.driveSync.folderName}" to Google Drive.`
-        );
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Unknown Drive error';
-        record.driveSync.status = 'error';
-        record.driveSync.lastError = msg.slice(0, 300);
-        failed += 1;
-        errors.push({ appId: record.appId, error: msg });
-        addAudit(admin.email, 'DRIVE_SYNC_ERROR', record.appId, msg.slice(0, 200));
-      }
-    }
-
-    saveStore();
-    res.json({ synced, failed, errors, masterFolderId });
-  });
-
-  // --- Mount Vite Middleware (dev) or Serve Built SPA (prod) ---
+  // Mount Vite in dev or static dist in production
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -1747,16 +1513,13 @@ async function startServer() {
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
-    app.get(/^(?!\/api).*/, (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+    app.use((_req, res) => {
+      res.sendFile(path.resolve(distDir, 'index.html'));
     });
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Cytitrustfund server running on http://0.0.0.0:${PORT}`);
-    console.log(
-      `Verification scheduler active (current window: ${store.settings.verificationDurationSeconds}s).`
-    );
+    console.log(`Cytitrustfund Bank Plc server listening on http://localhost:${PORT} (zero-Firebase D1/R2 API mirror)`);
   });
 }
 

@@ -7,15 +7,6 @@ import {
   type KeyboardEvent,
 } from 'react';
 import {
-  collection,
-  limit,
-  onSnapshot,
-  orderBy,
-  query,
-  type Timestamp,
-  where,
-} from 'firebase/firestore';
-import {
   LogOut,
   MessageSquare,
   Plus,
@@ -23,26 +14,21 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
-import { useFirebaseAuth } from '../context/FirebaseAuthContext';
-import {
-  db,
-  handleFirestoreError,
-  OperationType,
-  signInWithGoogle,
-  signOutUser,
-} from '../lib/firebase';
+import { useAuth } from '../context/AuthContext';
 import {
   CHAT_LIMITS,
+  fetchChatThreads,
+  fetchThreadMessages,
   markVisitorThreadRead,
   sendVisitorMessage,
   type ChatMessage,
   type ChatThread,
 } from '../lib/chatService';
 
-function formatMessageTime(ts: Timestamp | null): string {
+function formatMessageTime(ts: number | null): string {
   if (!ts) return 'Sending';
   try {
-    return ts.toDate().toLocaleTimeString([], {
+    return new Date(ts).toLocaleTimeString([], {
       hour: '2-digit',
       minute: '2-digit',
     });
@@ -58,7 +44,7 @@ const STARTER_TOPICS = [
 ];
 
 export function LiveChatWidget() {
-  const { authReady, user } = useFirebaseAuth();
+  const { authReady, user, signIn, signOut } = useAuth();
   const [isOpen, setIsOpen] = useState(false);
   const [threads, setThreads] = useState<ChatThread[]>([]);
   const [forceNewThread, setForceNewThread] = useState(false);
@@ -66,42 +52,37 @@ export function LiveChatWidget() {
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
   const uid = user?.uid ?? null;
 
   useEffect(() => {
+    let active = true;
     if (!authReady || !uid) {
       setThreads([]);
       setMessages([]);
       return;
     }
 
-    const path = 'chat_threads';
-    const q = query(
-      collection(db, path),
-      where('visitorUid', '==', uid),
-      limit(20)
-    );
+    const loadThreads = () => {
+      fetchChatThreads()
+        .then((items) => {
+          if (!active) return;
+          items.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+          setThreads(items);
+        })
+        .catch(() => {});
+    };
 
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        const items = snapshot.docs.map((d) => d.data() as ChatThread);
-        items.sort((a, b) => {
-          const aTime = a.updatedAt?.toMillis() ?? 0;
-          const bTime = b.updatedAt?.toMillis() ?? 0;
-          return bTime - aTime;
-        });
-        setThreads(items);
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, path);
-      }
-    );
-
-    return unsubscribe;
+    loadThreads();
+    const timer = window.setInterval(loadThreads, 5000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
   }, [authReady, uid]);
 
   const activeThread = useMemo(() => {
@@ -113,30 +94,26 @@ export function LiveChatWidget() {
   const activeThreadId = activeThread?.threadId ?? null;
 
   useEffect(() => {
+    let active = true;
     if (!authReady || !uid || !activeThreadId) {
       setMessages([]);
       return;
     }
 
-    const path = `chat_threads/${activeThreadId}/messages`;
-    const q = query(
-      collection(db, path),
-      orderBy('createdAt', 'asc'),
-      limit(200)
-    );
+    const loadMessages = () => {
+      fetchThreadMessages(activeThreadId)
+        .then((items) => {
+          if (active) setMessages(items);
+        })
+        .catch(() => {});
+    };
 
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        const items = snapshot.docs.map((d) => d.data() as ChatMessage);
-        setMessages(items);
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, path);
-      }
-    );
-
-    return unsubscribe;
+    loadMessages();
+    const timer = window.setInterval(loadMessages, 4000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
   }, [authReady, uid, activeThreadId]);
 
   useEffect(() => {
@@ -175,17 +152,15 @@ export function LiveChatWidget() {
     [threads]
   );
 
-  async function handleSignIn() {
+  async function handleSignIn(e?: FormEvent) {
+    e?.preventDefault();
     setErrorBanner(null);
     setAuthLoading(true);
     try {
-      await signInWithGoogle();
+      await signIn(authEmail.trim().toLowerCase(), authPassword);
+      setAuthPassword('');
     } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : 'Unable to complete Google sign in.';
-      if (!msg.includes('popup-closed-by-user')) {
-        setErrorBanner('Sign in could not be completed. Please allow popups and try again.');
-      }
+      setErrorBanner(err instanceof Error ? err.message : 'Unable to sign in.');
     } finally {
       setAuthLoading(false);
     }
@@ -264,7 +239,7 @@ export function LiveChatWidget() {
                   type="button"
                   onClick={() => {
                     setForceNewThread(false);
-                    void signOutUser();
+                    void signOut();
                   }}
                   title="Sign out of chat"
                   aria-label="Sign out of chat"
@@ -299,7 +274,7 @@ export function LiveChatWidget() {
                   Start a live conversation
                 </h3>
                 <p className="text-sm text-[#667085] leading-relaxed">
-                  Verify your identity with Google to message our support administrator directly and receive real-time replies in this window.
+                  Sign in with your Cytitrustfund email and password to message our support administrator directly.
                 </p>
 
                 {errorBanner && (
@@ -309,19 +284,34 @@ export function LiveChatWidget() {
                 )}
               </div>
 
-              <div className="space-y-3 pt-4 border-t border-[#E2E7ED]">
+              <form onSubmit={handleSignIn} className="space-y-2.5 pt-4 border-t border-[#E2E7ED]">
+                <input
+                  type="email"
+                  required
+                  value={authEmail}
+                  onChange={(e) => setAuthEmail(e.target.value)}
+                  placeholder="Email address"
+                  className="w-full h-10 px-3 rounded-md border border-[#D0D7DE] bg-white text-sm focus:outline-none focus:border-[#2457A7]"
+                />
+                <input
+                  type="password"
+                  required
+                  value={authPassword}
+                  onChange={(e) => setAuthPassword(e.target.value)}
+                  placeholder="Password"
+                  className="w-full h-10 px-3 rounded-md border border-[#D0D7DE] bg-white text-sm focus:outline-none focus:border-[#2457A7]"
+                />
                 <button
-                  type="button"
+                  type="submit"
                   disabled={authLoading}
-                  onClick={() => void handleSignIn()}
-                  className="w-full py-3 px-4 text-sm font-semibold text-white bg-[#102B50] rounded-md hover:bg-[#2457A7] disabled:opacity-60 transition-colors"
+                  className="w-full py-2.5 px-4 text-sm font-semibold text-white bg-[#102B50] rounded-md hover:bg-[#2457A7] disabled:opacity-60 transition-colors"
                 >
-                  {authLoading ? 'Opening Google Sign-In...' : 'Continue with Google'}
+                  {authLoading ? 'Signing in...' : 'Sign In to Chat'}
                 </button>
                 <p className="text-[11px] text-[#667085] text-center">
                   Your conversation stays linked to your verified session.
                 </p>
-              </div>
+              </form>
             </div>
           ) : (
             <>

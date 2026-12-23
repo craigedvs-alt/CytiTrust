@@ -5,6 +5,7 @@ import { SearchableSelect, type SelectOption } from './SearchableSelect';
 import { COUNTRIES, getCountryByName } from '../../data/internationalData';
 import { registerCustomer } from '../../lib/onboardingApi';
 import { useOnboarding } from '../../context/OnboardingContext';
+import { isTurnstileEnabled, TurnstileWidget } from '../TurnstileWidget';
 
 interface RegistrationPageProps {
   onNavigate: (path: string) => void;
@@ -47,6 +48,7 @@ export function RegistrationPage({ onNavigate, onReturnHome }: RegistrationPageP
   const [touched, setTouched] = useState<Record<string, boolean>>({});
   const [submitting, setSubmitting] = useState(false);
   const [serverError, setServerError] = useState<string | null>(null);
+  const [turnstileToken, setTurnstileToken] = useState('');
 
   const selectedDialCode = useMemo(
     () => dialSelection.split(':')[1] || '+1',
@@ -100,6 +102,11 @@ export function RegistrationPage({ onNavigate, onReturnHome }: RegistrationPageP
     });
     if (!isFormValid || submitting) return;
 
+    if (isTurnstileEnabled() && !turnstileToken) {
+      setServerError('Please complete the security verification check before proceeding.');
+      return;
+    }
+
     setServerError(null);
     setSubmitting(true);
     try {
@@ -109,6 +116,7 @@ export function RegistrationPage({ onNavigate, onReturnHome }: RegistrationPageP
         mobileCountryCode: selectedDialCode,
         mobileNumber: cleanedPhone,
         countryOfResidence,
+        turnstileToken: turnstileToken || undefined,
       });
       setSession(result.token, result.application);
       onNavigate(result.nextRoute);
@@ -256,6 +264,11 @@ export function RegistrationPage({ onNavigate, onReturnHome }: RegistrationPageP
             </div>
           </div>
         </div>
+
+        <TurnstileWidget
+          onToken={setTurnstileToken}
+          onReset={() => setTurnstileToken('')}
+        />
 
         <div className="pt-4 border-t border-[#E2E7ED] flex flex-col-reverse sm:flex-row sm:items-center justify-between gap-4">
           <div className="text-xs text-[#667085]">
