@@ -6,8 +6,9 @@ pages_build_output_dir = "dist"
 # Create with: npx wrangler d1 create cytitrustfund-db
 [[d1_databases]]
 binding = "DB"
-database_name = "cytitrustfund-db"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_name = "cytitrust-admin"
+database_id = "de967edf-efe9-4d12-a653-39b85ae13baf"
+
 
 # Cloudflare R2 Object Storage Bucket Binding (for KYC & customer documents)
 # Create with: npx wrangler r2 bucket create cytitrustfund-files
