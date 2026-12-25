@@ -293,6 +293,47 @@ function deriveAccountNumber(seed: string, prefix: string): string {
   const body = String(hash % 100_000_000).padStart(8, '0');
   return `${prefix}-${body.slice(0, 4)}-${body.slice(4, 8)}`;
 }
+async function provisionCustomerAccount(
+  db: D1Database,
+  email: string,
+  fullName: string,
+  passwordHash: string | null
+): Promise<void> {
+  const normalized = email.trim().toLowerCase();
+  if (!normalized) return;
+  const existing = await db
+    .prepare('SELECT uid FROM users WHERE email = ?')
+    .bind(normalized)
+    .first<{ uid: string }>();
+  if (existing) return;
+
+  const now = Date.now();
+  const uid = generateId('usr');
+  const name = fullName || 'Customer';
+  await db.batch([
+    db
+      .prepare(
+        'INSERT INTO users (uid, email, full_name, role, password_hash, email_verified, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)'
+      )
+      .bind(uid, normalized, name, 'customer', passwordHash, now, now),
+    db
+      .prepare(
+        `INSERT INTO bank_accounts
+         (uid, owner_name, owner_email, account_status, account_number_usd, account_number_eur, account_number_gbp, balance_usd, balance_eur, balance_gbp, risk_note, created_at, updated_at)
+         VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, '', ?, ?)`
+      )
+      .bind(
+        uid, name, normalized,
+        deriveAccountNumber(uid, '8401'),
+        deriveAccountNumber(`${uid}:eur`, '9782'),
+        deriveAccountNumber(`${uid}:gbp`, '8263'),
+        STARTER_BALANCES.balanceUsd,
+        STARTER_BALANCES.balanceEur,
+        STARTER_BALANCES.balanceGbp,
+        now, now
+      ),
+  ]);
+}
 
 function sanitizeFileExt(name: string): string {
   const idx = name.lastIndexOf('.');
@@ -464,11 +505,19 @@ async function buildPublicApplication(db: D1Database, row: Record<string, unknow
          SET status = ?, account_status = ?, approval_type = ?, approved_at = ?, demo_account_json = ?, current_stage = 'completed', updated_at = ?
          WHERE app_id = ?`
       )
-      .bind(status, accountStatus, approvalType, approvedAt, JSON.stringify(demoAccount), Date.now(), appId)
+            .bind(status, accountStatus, approvalType, approvedAt, JSON.stringify(demoAccount), Date.now(), appId)
       .run();
+
+    await provisionCustomerAccount(
+      db,
+      String(row.email),
+      String(row.full_name),
+      row.password_hash ? String(row.password_hash) : null
+    );
   }
 
   const remainingSeconds =
+
     status === 'VERIFICATION PENDING' && verificationDeadline
       ? Math.max(0, Math.ceil((verificationDeadline - Date.now()) / 1000))
       : 0;
@@ -1593,10 +1642,21 @@ export async function onRequest(context: PagesContext): Promise<Response> {
             .bind(status, status, note, approvalType, approvedAt, demoAccount ? JSON.stringify(demoAccount) : null, now, appId)
             .run();
 
-          await appendAudit(db, admin.email, 'STATUS_UPDATED', appId, `Application marked ${status}. ${note}`);
+                   await appendAudit(db, admin.email, 'STATUS_UPDATED', appId, `Application marked ${status}. ${note}`);
           const appEmail = String(row.email || '');
           const appFullName = String(row.full_name || 'Applicant');
+
+          if (status === 'APPROVED') {
+            await provisionCustomerAccount(
+              db,
+              appEmail,
+              appFullName,
+              row.password_hash ? String(row.password_hash) : null
+            );
+          }
+
           const accountCfg = row.account_config_json ? JSON.parse(String(row.account_config_json)) as { emailAlerts?: boolean } : {};
+
           if (appEmail && accountCfg.emailAlerts !== false) {
             await sendEmailAlert(env, {
               to: appEmail,
