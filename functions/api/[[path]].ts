@@ -107,10 +107,11 @@ const VALID_ACCOUNT_STATUSES = new Set<AccountStatus>(['active', 'under_review',
 const VALID_TX_STATUSES = new Set<TransactionStatus>(['pending', 'approved', 'declined']);
 
 const STARTER_BALANCES = {
-  balanceUsd: 18450,
-  balanceEur: 7240.5,
-  balanceGbp: 5610.25,
+  balanceUsd: 0,
+  balanceEur: 0,
+  balanceGbp: 0,
 };
+
 
 let ephemeralSessionSecret: string | null = null;
 const textEncoder = new TextEncoder();
@@ -293,6 +294,44 @@ function deriveAccountNumber(seed: string, prefix: string): string {
   const body = String(hash % 100_000_000).padStart(8, '0');
   return `${prefix}-${body.slice(0, 4)}-${body.slice(4, 8)}`;
 }
+async function logCardEvent(
+  db: D1Database,
+  cardId: string,
+  _uid: string,
+  eventType: string,
+  actor: string,
+  detail: string
+): Promise<void> {
+  await db
+    .prepare(
+      'INSERT INTO card_events (event_id, card_id, event_type, actor, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+    )
+    .bind(generateId('cev'), cardId, eventType, actor, detail.slice(0, 500), Date.now())
+    .run();
+}
+
+function luhnCheckDigit(partial: string): number {
+  let sum = 0;
+  let double = true;
+  for (let i = partial.length - 1; i >= 0; i -= 1) {
+    let d = partial.charCodeAt(i) - 48;
+    if (double) {
+      d *= 2;
+      if (d > 9) d -= 9;
+    }
+    sum += d;
+    double = !double;
+  }
+  return (10 - (sum % 10)) % 10;
+}
+
+function generatePan(): string {
+  let body = '5399'; // 16-digit PAN, Luhn-valid
+  const rnd = crypto.getRandomValues(new Uint8Array(11));
+  for (let i = 0; i < 11; i += 1) body += String(rnd[i] % 10);
+  return body + String(luhnCheckDigit(body));
+}
+
 async function provisionCustomerAccount(
   db: D1Database,
   email: string,
@@ -1943,6 +1982,221 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         const updated = await db.prepare('SELECT * FROM onboarding_applications WHERE app_id = ?').bind(appId).first<Record<string, unknown>>();
         return jsonResponse({ application: updated ? await buildPublicApplication(db, updated) : null });
       }
+    }
+
+        // ==================== DEBIT CARD APPLICATIONS ====================
+
+    if (path === '/api/cards/apply' && method === 'POST') {
+      const auth = await verifyToken(getBearerToken(request), env);
+      if (!auth) return errorResponse('Not authenticated', 401);
+      const body = await readJsonBody<{
+        cardholderName?: string;
+        currency?: string;
+        deliveryAddress?: string;
+        deliveryMethod?: string;
+        note?: string;
+      }>(request);
+      const db = env.DB;
+
+      const existing = await db
+        .prepare("SELECT card_id, status FROM cards WHERE uid = ? AND status IN ('pending','active','frozen')")
+        .bind(auth.sub)
+        .first<{ card_id: string; status: string }>();
+      if (existing) {
+        return errorResponse(`You already have a card with status "${existing.status}".`, 409);
+      }
+
+      const currency = VALID_CURRENCIES.has(String(body.currency || 'GBP') as CurrencyCode)
+        ? String(body.currency)
+        : 'GBP';
+      const cardId = generateId('card');
+      const now = Date.now();
+
+      await db
+        .prepare(
+          `INSERT INTO cards
+           (card_id, uid, owner_email, owner_name, currency, status, cardholder_name,
+            delivery_address, delivery_method, application_note, applied_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          cardId, auth.sub, auth.email, auth.name, currency,
+          String(body.cardholderName || auth.name || '').trim(),
+          String(body.deliveryAddress || '').trim(),
+          String(body.deliveryMethod || 'digital'),
+          String(body.note || '').trim(),
+          now, now
+        )
+        .run();
+
+      await logCardEvent(db, cardId, auth.sub, 'applied', auth.email, `Applied for a ${currency} debit card`);
+      return jsonResponse({ cardId, status: 'pending' }, 201);
+    }
+
+    if (path === '/api/cards' && method === 'GET') {
+      const auth = await verifyToken(getBearerToken(request), env);
+      if (!auth) return errorResponse('Not authenticated', 401);
+      const rows = await env.DB
+        .prepare(
+          `SELECT card_id, card_type, card_brand, currency, status, cardholder_name,
+                  pan_last4, expiry_month, expiry_year, delivery_method, admin_note,
+                  applied_at, reviewed_at, activated_at, frozen_at,
+                  daily_limit, monthly_limit, online_enabled, contactless_enabled, atm_enabled
+           FROM cards WHERE uid = ? ORDER BY applied_at DESC`
+        )
+        .bind(auth.sub)
+        .all();
+      return jsonResponse({ cards: rows.results });
+    }
+
+    const cardDetailMatch = path.match(/^\/api\/cards\/([^/]+)$/);
+    if (cardDetailMatch && method === 'GET') {
+      const auth = await verifyToken(getBearerToken(request), env);
+      if (!auth) return errorResponse('Not authenticated', 401);
+      const cardId = cardDetailMatch[1];
+      const card = await env.DB
+        .prepare('SELECT * FROM cards WHERE card_id = ? AND uid = ?')
+        .bind(cardId, auth.sub)
+        .first<Record<string, unknown>>();
+      if (!card) return errorResponse('Card not found', 404);
+
+      const isLive = card.status === 'active' || card.status === 'frozen';
+      if (isLive) {
+        await logCardEvent(env.DB, cardId, auth.sub, 'details_viewed', auth.email, 'Card details viewed');
+      }
+      return jsonResponse({
+        card: {
+          ...card,
+          pan_full: isLive ? card.pan_full : null,
+          cvv: isLive ? card.cvv : null,
+        },
+      });
+    }
+
+    const cardFreezeMatch = path.match(/^\/api\/cards\/([^/]+)\/freeze$/);
+    if (cardFreezeMatch && method === 'POST') {
+      const auth = await verifyToken(getBearerToken(request), env);
+      if (!auth) return errorResponse('Not authenticated', 401);
+      const cardId = cardFreezeMatch[1];
+      const card = await env.DB
+        .prepare('SELECT status FROM cards WHERE card_id = ? AND uid = ?')
+        .bind(cardId, auth.sub)
+        .first<{ status: string }>();
+      if (!card) return errorResponse('Card not found', 404);
+      if (card.status !== 'active' && card.status !== 'frozen') {
+        return errorResponse('Only an active card can be frozen.', 400);
+      }
+      const next = card.status === 'active' ? 'frozen' : 'active';
+      const now = Date.now();
+      await env.DB
+        .prepare('UPDATE cards SET status = ?, frozen_at = ?, updated_at = ? WHERE card_id = ?')
+        .bind(next, next === 'frozen' ? now : null, now, cardId)
+        .run();
+      await logCardEvent(env.DB, cardId, auth.sub, next === 'frozen' ? 'frozen' : 'unfrozen', auth.email, `Card ${next}`);
+      return jsonResponse({ status: next });
+    }
+
+    const cardCancelMatch = path.match(/^\/api\/cards\/([^/]+)\/cancel$/);
+    if (cardCancelMatch && method === 'POST') {
+      const auth = await verifyToken(getBearerToken(request), env);
+      if (!auth) return errorResponse('Not authenticated', 401);
+      const cardId = cardCancelMatch[1];
+      const card = await env.DB
+        .prepare('SELECT status FROM cards WHERE card_id = ? AND uid = ?')
+        .bind(cardId, auth.sub)
+        .first<{ status: string }>();
+      if (!card) return errorResponse('Card not found', 404);
+      if (card.status === 'cancelled') return errorResponse('Card is already cancelled.', 400);
+      await env.DB
+        .prepare("UPDATE cards SET status = 'cancelled', updated_at = ? WHERE card_id = ?")
+        .bind(Date.now(), cardId)
+        .run();
+      await logCardEvent(env.DB, cardId, auth.sub, 'cancelled', auth.email, 'Card cancelled by customer');
+      return jsonResponse({ status: 'cancelled' });
+    }
+
+    const cardHistoryMatch = path.match(/^\/api\/cards\/([^/]+)\/history$/);
+    if (cardHistoryMatch && method === 'GET') {
+      const auth = await verifyToken(getBearerToken(request), env);
+      if (!auth) return errorResponse('Not authenticated', 401);
+      const cardId = cardHistoryMatch[1];
+      const owned = await env.DB
+        .prepare('SELECT card_id FROM cards WHERE card_id = ? AND uid = ?')
+        .bind(cardId, auth.sub)
+        .first<{ card_id: string }>();
+      if (!owned) return errorResponse('Card not found', 404);
+      const events = await env.DB
+        .prepare('SELECT event_id, event_type, actor, detail, created_at FROM card_events WHERE card_id = ? ORDER BY created_at DESC')
+        .bind(cardId)
+        .all();
+      return jsonResponse({ events: events.results });
+    }
+
+    if (path === '/api/admin/cards' && method === 'GET') {
+      const auth = await verifyToken(getBearerToken(request), env);
+      if (!auth || auth.role !== 'admin') return errorResponse('Not authorised', 401);
+      const statusFilter = new URL(request.url).searchParams.get('status');
+      const rows = statusFilter
+        ? await env.DB.prepare('SELECT * FROM cards WHERE status = ? ORDER BY applied_at DESC').bind(statusFilter).all()
+        : await env.DB.prepare('SELECT * FROM cards ORDER BY applied_at DESC').all();
+      return jsonResponse({ cards: rows.results });
+    }
+
+    const cardApproveMatch = path.match(/^\/api\/admin\/cards\/([^/]+)\/approve$/);
+    if (cardApproveMatch && method === 'POST') {
+      const auth = await verifyToken(getBearerToken(request), env);
+      if (!auth || auth.role !== 'admin') return errorResponse('Not authorised', 401);
+      const cardId = cardApproveMatch[1];
+      const card = await env.DB
+        .prepare('SELECT card_id, uid, status FROM cards WHERE card_id = ?')
+        .bind(cardId)
+        .first<{ card_id: string; uid: string; status: string }>();
+      if (!card) return errorResponse('Card not found', 404);
+      if (card.status !== 'pending') return errorResponse(`Card is already ${card.status}.`, 400);
+
+      const pan = generatePan();
+      const nowDate = new Date();
+      const expiryMonth = nowDate.getMonth() + 1;
+      const expiryYear = nowDate.getFullYear() + 4;
+      const cvv = String(100 + (crypto.getRandomValues(new Uint32Array(1))[0] % 900));
+      const now = Date.now();
+
+      await env.DB
+        .prepare(
+          `UPDATE cards SET status = 'active', pan_full = ?, pan_last4 = ?, expiry_month = ?,
+           expiry_year = ?, cvv = ?, reviewed_at = ?, reviewed_by = ?, activated_at = ?, updated_at = ?
+           WHERE card_id = ?`
+        )
+        .bind(pan, pan.slice(-4), expiryMonth, expiryYear, cvv, now, auth.email, now, now, cardId)
+        .run();
+
+      await logCardEvent(env.DB, cardId, card.uid, 'approved', auth.email, 'Card approved and issued');
+      return jsonResponse({ status: 'active', panLast4: pan.slice(-4) });
+    }
+
+    const cardDeclineMatch = path.match(/^\/api\/admin\/cards\/([^/]+)\/decline$/);
+    if (cardDeclineMatch && method === 'POST') {
+      const auth = await verifyToken(getBearerToken(request), env);
+      if (!auth || auth.role !== 'admin') return errorResponse('Not authorised', 401);
+      const cardId = cardDeclineMatch[1];
+      const body = await readJsonBody<{ note?: string }>(request);
+      const card = await env.DB
+        .prepare('SELECT card_id, uid, status FROM cards WHERE card_id = ?')
+        .bind(cardId)
+        .first<{ card_id: string; uid: string; status: string }>();
+      if (!card) return errorResponse('Card not found', 404);
+      if (card.status !== 'pending') return errorResponse(`Card is already ${card.status}.`, 400);
+
+      const now = Date.now();
+      await env.DB
+        .prepare(
+          "UPDATE cards SET status = 'declined', admin_note = ?, reviewed_at = ?, reviewed_by = ?, updated_at = ? WHERE card_id = ?"
+        )
+        .bind(String(body.note || 'Application declined'), now, auth.email, now, cardId)
+        .run();
+
+      await logCardEvent(env.DB, cardId, card.uid, 'declined', auth.email, String(body.note || 'Application declined'));
+      return jsonResponse({ status: 'declined' });
     }
 
     return errorResponse(`API route not found: ${method} ${path}`, 404);
