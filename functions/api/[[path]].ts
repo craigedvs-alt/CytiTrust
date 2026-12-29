@@ -551,6 +551,7 @@ async function appendAudit(
     .run();
 }
 
+
 function mapAccountRow(row: Record<string, unknown>) {
   return {
     uid: String(row.uid),
