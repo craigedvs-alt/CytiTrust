@@ -332,6 +332,133 @@ function generatePan(): string {
   return body + String(luhnCheckDigit(body));
 }
 
+const CYTITRUST_SORT_CODE = '00-42-17';
+const CYTITRUST_IE_BANK_CODE = 'CYTI';
+const CYTITRUST_IE_SORT_CODE = '990001';
+const CYTITRUST_BIC = 'CYTIIE2D';
+
+function abaCheckDigit(first8: string): number {
+  const weights = [3, 7, 1, 3, 7, 1, 3, 7];
+  let sum = 0;
+  for (let i = 0; i < 8; i += 1) {
+    sum += (first8.charCodeAt(i) - 48) * weights[i];
+  }
+  return (10 - (sum % 10)) % 10;
+}
+
+function randomDigits(count: number): string {
+  const rnd = crypto.getRandomValues(new Uint8Array(count));
+  let out = '';
+  for (let i = 0; i < count; i += 1) out += String(rnd[i] % 10);
+  return out;
+}
+
+function generateRoutingNumber(): string {
+  const body = '99' + randomDigits(6);
+  return body + String(abaCheckDigit(body));
+}
+
+function generateUsAccountNumber(): string {
+  return randomDigits(10);
+}
+
+function generateGbAccountNumber(): string {
+  const d = randomDigits(8);
+  return `${d.slice(0, 4)} ${d.slice(4)}`;
+}
+
+function ibanCheckDigits(countryCode: string, bban: string): string {
+  const rearranged = `${bban}${countryCode}00`;
+  let remainder = 0;
+  for (const ch of rearranged) {
+    const code = ch.charCodeAt(0);
+    const expanded = code >= 65 && code <= 90 ? String(code - 55) : ch;
+    for (const digit of expanded) {
+      remainder = (remainder * 10 + (digit.charCodeAt(0) - 48)) % 97;
+    }
+  }
+  return String(98 - remainder).padStart(2, '0');
+}
+
+function generateIbanEur(): string {
+  const bban = CYTITRUST_IE_BANK_CODE + CYTITRUST_IE_SORT_CODE + randomDigits(8);
+  return `IE${ibanCheckDigits('IE', bban)}${bban}`;
+}
+
+function formatIban(iban: string): string {
+  return iban.replace(/(.{4})/g, '$1 ').trim();
+}
+
+async function assignAccountDetails(db: D1Database, uid: string): Promise<void> {
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const accountNumberUsd = generateUsAccountNumber();
+    const routingNumberUsd = generateRoutingNumber();
+    const accountNumberGbp = generateGbAccountNumber();
+    const ibanEur = generateIbanEur();
+
+    const clash = await db
+      .prepare(
+        `SELECT uid FROM bank_accounts
+          WHERE uid <> ?
+            AND (account_number_usd = ?
+              OR routing_number_usd = ?
+              OR account_number_gbp = ?
+              OR iban_eur = ?)
+          LIMIT 1`
+      )
+      .bind(uid, accountNumberUsd, routingNumberUsd, accountNumberGbp, ibanEur)
+      .first<{ uid: string }>();
+    if (clash) continue;
+
+    await db
+      .prepare(
+        `UPDATE bank_accounts
+            SET account_number_usd = ?,
+                routing_number_usd = ?,
+                account_number_gbp = ?,
+                sort_code_gbp = ?,
+                iban_eur = ?
+          WHERE uid = ?`
+      )
+      .bind(
+        accountNumberUsd,
+        routingNumberUsd,
+        accountNumberGbp,
+        CYTITRUST_SORT_CODE,
+        ibanEur,
+        uid
+      )
+      .run();
+    return;
+  }
+  throw new Error('Could not allocate a unique account number');
+}
+
+async function ensureEurIban(
+  db: D1Database,
+  uid: string,
+  current: string | null | undefined
+): Promise<string> {
+  if (current && current.trim()) return current.trim();
+
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const ibanEur = generateIbanEur();
+    const clash = await db
+      .prepare('SELECT uid FROM bank_accounts WHERE uid <> ? AND iban_eur = ? LIMIT 1')
+      .bind(uid, ibanEur)
+      .first<{ uid: string }>();
+    if (clash) continue;
+
+    await db
+      .prepare('UPDATE bank_accounts SET iban_eur = ? WHERE uid = ?')
+      .bind(ibanEur, uid)
+      .run();
+    return ibanEur;
+  }
+  throw new Error('Could not allocate a unique IBAN');
+}
+
+
 async function provisionCustomerAccount(
   db: D1Database,
   email: string,
@@ -371,7 +498,8 @@ async function provisionCustomerAccount(
         STARTER_BALANCES.balanceGbp,
         now, now
       ),
-  ]);
+  ]);    await assignAccountDetails(db, uid);
+
 }
 
 function sanitizeFileExt(name: string): string {
@@ -430,8 +558,12 @@ function mapAccountRow(row: Record<string, unknown>) {
     ownerEmail: String(row.owner_email),
     accountStatus: String(row.account_status) as AccountStatus,
     accountNumberUsd: String(row.account_number_usd),
+    routingNumberUsd: String(row.routing_number_usd || ''),
     accountNumberEur: String(row.account_number_eur),
+    ibanEur: String(row.iban_eur || ''),
+    bicEur: CYTITRUST_BIC,
     accountNumberGbp: String(row.account_number_gbp),
+    sortCodeGbp: String(row.sort_code_gbp || CYTITRUST_SORT_CODE),
     balanceUsd: Number(row.balance_usd),
     balanceEur: Number(row.balance_eur),
     balanceGbp: Number(row.balance_gbp),
@@ -440,6 +572,7 @@ function mapAccountRow(row: Record<string, unknown>) {
     updatedAt: Number(row.updated_at),
   };
 }
+
 
 function mapTransactionRow(row: Record<string, unknown>) {
   return {
@@ -860,7 +993,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
             now,
             now
           ),
-      ]);
+      ]);    await assignAccountDetails(db, uid);
+
 
       const token = await signToken({ sub: uid, email, name: fullName, role: 'customer', scope: 'app' }, env);
       void sendEmailAlert(env, {
@@ -1022,6 +1156,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
               now
             )
             .run();
+                      await assignAccountDetails(db, session.sub);
+
           row = await db.prepare('SELECT * FROM bank_accounts WHERE uid = ?').bind(session.sub).first<Record<string, unknown>>();
         }
         return jsonResponse({ account: row ? mapAccountRow(row) : null });
@@ -1126,6 +1262,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
           db.prepare(`UPDATE bank_accounts SET ${col} = ?, updated_at = ? WHERE uid = ?`).bind(nextBalance, now, String(tx.owner_uid)),
           db.prepare("UPDATE transactions SET status = 'approved', admin_note = ?, updated_at = ? WHERE tx_id = ?").bind(adminNote, now, txId),
         ]);
+        
         if (acc.owner_email) {
           await sendEmailAlert(env, {
             to: String(acc.owner_email),
